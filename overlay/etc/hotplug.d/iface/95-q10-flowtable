@@ -1,0 +1,7 @@
+#!/bin/sh
+[ "$INTERFACE" = "wan" ] || exit 0
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+[ -n "$DEVICE" ] || exit 0
+if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+	nft add flowtable inet fw4 ft "{ devices = { $DEVICE }; }" 2>/dev/null || true
+fi

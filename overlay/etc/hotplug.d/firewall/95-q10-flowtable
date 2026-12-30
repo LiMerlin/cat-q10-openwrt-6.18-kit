@@ -1,0 +1,6 @@
+#!/bin/sh
+if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+	for dev in $(ip -4 -o addr show | awk '/ccmni[0-9]+/ {print $2}' | sort -u); do
+		nft add flowtable inet fw4 ft "{ devices = { $dev }; }" 2>/dev/null || true
+	done
+fi

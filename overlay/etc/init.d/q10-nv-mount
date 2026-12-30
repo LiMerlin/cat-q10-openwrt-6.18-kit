@@ -1,0 +1,116 @@
+#!/bin/sh /etc/rc.common
+START=00
+STOP=99
+
+log() {
+	[ ! -w /dev/kmsg ] || printf '<6>q10-nv-mount: %s\n' "$*" > /dev/kmsg
+	logger -t q10-nv-mount "$*" 2>/dev/null || true
+}
+
+mtd_num_by_name() {
+	awk -F: -v n="\"$1\"" '$2 ~ n {gsub(/^mtd/,"",$1); print $1; exit}' /proc/mtd
+}
+
+attach_mtd_ubi() {
+	local mtd="$1" path
+	[ -n "$mtd" ] || return 1
+	for path in /sys/class/ubi/ubi[0-9]*; do
+		[ -r "$path/mtd_num" ] || continue
+		if [ "$(cat "$path/mtd_num" 2>/dev/null)" = "$mtd" ]; then
+			echo "${path##*/}"
+			return 0
+		fi
+	done
+	/usr/sbin/ubiattach -m "$mtd" >/dev/null 2>&1 || return 1
+	for path in /sys/class/ubi/ubi[0-9]*; do
+		[ -r "$path/mtd_num" ] || continue
+		if [ "$(cat "$path/mtd_num" 2>/dev/null)" = "$mtd" ]; then
+			echo "${path##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_ubi_vol() {
+	local ubi="$1" want="$2" v
+	for v in /sys/class/ubi/"${ubi}"_[0-9]*; do
+		[ -r "$v/name" ] || continue
+		if [ "$(cat "$v/name" 2>/dev/null)" = "$want" ]; then
+			echo "/dev/${v##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+mount_ubi_vol() {
+	local dev="$1" mp="$2"
+	[ -n "$dev" ] || return 1
+	mkdir -p "$mp"
+	if grep -qs " ${mp} " /proc/mounts; then
+		return 0
+	fi
+	mount -t ubifs -o noatime,nodiratime,nosuid,nodev "$dev" "$mp" || {
+		log "mount $dev -> $mp failed (preserving contents)"
+		return 1
+	}
+}
+
+start() {
+	/usr/sbin/q10-setup-links.sh
+	mkdir -p /mnt/vendor/protect_f /mnt/vendor/protect_s /mnt/vendor/nvcfg \
+	         /mnt/vendor/nvdata /mnt/vendor/nvram /mnt/vendor/proinfo \
+	         /mnt/vendor/mdota /mnt/vendor/mdota2 /data /customer
+
+	# Mount Q10 factory UBI protect (mtd10): protect1, protect2, nvcfg (NEVER format!)
+	local mtd_prot ubi_prot v
+	mtd_prot="$(mtd_num_by_name protect)"
+	if [ -n "$mtd_prot" ]; then
+		ubi_prot="$(attach_mtd_ubi "$mtd_prot")"
+		if [ -n "$ubi_prot" ]; then
+			v="$(find_ubi_vol "$ubi_prot" protect1)" && mount_ubi_vol "$v" /mnt/vendor/protect_f
+			v="$(find_ubi_vol "$ubi_prot" protect2)" && mount_ubi_vol "$v" /mnt/vendor/protect_s
+			v="$(find_ubi_vol "$ubi_prot" nvcfg)"    && mount_ubi_vol "$v" /mnt/vendor/nvcfg
+		fi
+	fi
+
+	# Mount Q10 factory UBI nvdata (mtd11) (NEVER format!)
+	local mtd_nvd ubi_nvd
+	mtd_nvd="$(mtd_num_by_name nvdata)"
+	if [ -n "$mtd_nvd" ]; then
+		ubi_nvd="$(attach_mtd_ubi "$mtd_nvd")"
+		if [ -n "$ubi_nvd" ]; then
+			v="$(find_ubi_vol "$ubi_nvd" nvdata)" && mount_ubi_vol "$v" /mnt/vendor/nvdata
+		fi
+	fi
+	mkdir -p /mnt/vendor/nvdata/md_cmn 2>/dev/null || true
+
+	# Mount Q10 user_data (mtd45) if UBI present
+	local mtd_ud ubi_ud
+	mtd_ud="$(mtd_num_by_name user_data)"
+	if [ -n "$mtd_ud" ]; then
+		ubi_ud="$(attach_mtd_ubi "$mtd_ud" || true)"
+		if [ -n "$ubi_ud" ]; then
+			v="$(find_ubi_vol "$ubi_ud" data || find_ubi_vol "$ubi_ud" user_data || find_ubi_vol "$ubi_ud" customer || true)"
+			[ -n "$v" ] && mount_ubi_vol "$v" /data
+		fi
+	fi
+
+	# Create regular raw NVRAM/proinfo backing files (aligned with 192.168.11.1 0mount_all;
+	# mtd14 nvram is YAFFS2 for Slot A 4.19, so never overwrite mtd14 directly from 6.18!)
+	local nv_dir=/data/.q10-nvram
+	if ! grep -qs " /data " /proc/mounts; then
+		nv_dir=/etc/q10-nvram
+	fi
+	mkdir -p "$nv_dir" /mnt/vendor/nvram /mnt/vendor/proinfo
+	grep -qs " /mnt/vendor/nvram " /proc/mounts || mount --bind "$nv_dir" /mnt/vendor/nvram 2>/dev/null || true
+	if [ ! -e /mnt/vendor/nvram/raw ]; then
+		dd if=/dev/zero of=/mnt/vendor/nvram/raw bs=1024 seek=24575 count=1 2>/dev/null || true
+	fi
+	if [ ! -e /mnt/vendor/nvram/proinfo_raw ]; then
+		dd if=/dev/zero of=/mnt/vendor/nvram/proinfo_raw bs=1024 seek=511 count=1 2>/dev/null || true
+	fi
+	[ -e /mnt/vendor/proinfo/raw ] || ln -snf /mnt/vendor/nvram/proinfo_raw /mnt/vendor/proinfo/raw
+	log "Q10 factory NV mounts complete"
+}

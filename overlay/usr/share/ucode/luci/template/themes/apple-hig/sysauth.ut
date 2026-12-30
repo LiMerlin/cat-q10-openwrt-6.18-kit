@@ -1,0 +1,48 @@
+{%
+	import { stat } from 'fs';
+	const boardinfo = ubus.call('system', 'board');
+	const hostname = striptags(boardinfo?.hostname ?? 'CAT-Q10');
+	const css_st = stat('/www' + media + '/cascade.css');
+	const css_ver = css_st ? sprintf('%d-%d', css_st.mtime, css_st.size) : '1';
+	http.prepare_content('text/html; charset=UTF-8');
+-%}
+<!DOCTYPE html>
+<html lang="{{ dispatcher.lang }}">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<title>{{ hostname }} · {{ _('Authorization Required') }}</title>
+	<link rel="stylesheet" href="{{ media }}/cascade.css?v={{ css_ver }}">
+</head>
+<body class="ah-login-body">
+<main class="ah-login-wrap">
+	<div class="ah-login-card">
+		<div class="ah-login-brand">
+			<span class="ah-brand-mark" style="width:44px;height:44px;border-radius:14px">
+				<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="8" width="20" height="12" rx="3"/><path d="M6 8V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v3"/><path d="M6 14h.01M10 14h.01"/></svg>
+			</span>
+			<h1>{{ hostname }}</h1>
+			<p>{{ _('Please enter your username and password.') }}</p>
+		</div>
+
+		{% if (fuser): %}
+		<div class="alert-message error" style="margin-bottom:16px">
+			{{ _('Invalid username and/or password! Please try again.') }}
+		</div>
+		{% endif %}
+
+		<form method="post" action="{{ http.getenv('REQUEST_URI') }}">
+			<div class="ah-field-group">
+				<label for="luci_username">{{ _('Username') }}</label>
+				<input class="ah-field" name="luci_username" id="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser ?? 'root', true) }}">
+			</div>
+			<div class="ah-field-group">
+				<label for="luci_password">{{ _('Password') }}</label>
+				<input class="ah-field" name="luci_password" id="luci_password" type="password" autocomplete="current-password" autofocus>
+			</div>
+			<button class="ah-btn ah-btn-prominent" type="submit" style="width:100%;margin-top:8px">{{ _('Log in') }}</button>
+		</form>
+	</div>
+</main>
+</body>
+</html>

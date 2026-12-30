@@ -1,0 +1,29 @@
+{
+	"luci-app-q10-voice": {
+		"description": "Grant access to CAT Q10 Web Two-Way Voice Calling and MIPC 0x605 SMS",
+		"read": {
+			"ubus": {
+				"q10": [
+					"call_status",
+					"records",
+					"sms_list"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"q10": [
+					"call_status",
+					"dial",
+					"answer",
+					"hangup",
+					"dtmf",
+					"voice",
+					"records",
+					"sms_list",
+					"sms_send"
+				]
+			}
+		}
+	}
+}

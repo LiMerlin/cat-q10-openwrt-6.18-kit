@@ -1,0 +1,101 @@
+{
+	"admin/windmodem": {
+		"title": "首页",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "rg500l/home"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-rg500l-panel"
+			]
+		}
+	},
+	"admin/modem": {
+		"title": "基带管理",
+		"order": 35,
+		"action": {
+			"type": "firstchild",
+			"recurse": true
+		}
+	},
+	"admin/modem/overview": {
+		"title": "蜂窝概览",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "modem/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	},
+	"admin/modem/bandlock": {
+		"title": "频段与小区控制",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "q10/bands"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	},
+	"admin/modem/network": {
+		"title": "拨号与网络",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "modem/network"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	},
+	"admin/modem/sms": {
+		"title": "蜂窝短信",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "modem/sms"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	},
+	"admin/modem/voice": {
+		"title": "蜂窝语音",
+		"order": 45,
+		"action": {
+			"type": "view",
+			"path": "rg500l/dial"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	},
+	"admin/modem/tools": {
+		"title": "AT 与工程工具",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "modem/tools"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-q10-modem"
+			]
+		}
+	}
+}

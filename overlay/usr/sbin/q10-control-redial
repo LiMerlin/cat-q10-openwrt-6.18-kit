@@ -1,0 +1,9 @@
+#!/bin/sh
+# Adapted from COMPAL-Q10-MT6890-OPENWRT612 q10-control-redial for wan interface
+mkdir -p /var/lock /tmp/q10
+exec 9>/var/lock/q10-control-redial.lock
+flock -n 9 || exit 0
+sleep 2
+ifdown wan >/dev/null 2>&1 || true
+sleep 2
+ifup wan >/dev/null 2>&1 || true

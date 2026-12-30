@@ -1,0 +1,20 @@
+{
+	"admin/windmodem": {
+		"title": "首页",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "rg500l/home"
+		},
+		"depends": {
+			"acl": [ "luci-app-rg500l-panel" ]
+		}
+	},
+	"admin/modem/windmodem": {
+		"title": "Wind Modem",
+		"action": {
+			"type": "view",
+			"path": "modem/windmodem"
+		}
+	}
+}

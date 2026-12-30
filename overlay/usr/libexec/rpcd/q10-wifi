@@ -1,0 +1,239 @@
+#!/bin/sh
+# q10-wifi - RPCD backend for COMPAL CAT Q10 NXP 88W9098 Wi-Fi management
+
+CONF=/etc/q10-wifi.conf
+
+json_esc() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'
+}
+
+jnum() {
+	case "$1" in
+		''|*[!0-9-]*) printf '0' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"save": {
+		"wifi_enable": 1,
+		"country": "CN",
+		"ssid_5g": "str",
+		"pass_5g": "str",
+		"chan_5g": 149,
+		"ssid_2g": "str",
+		"pass_2g": "str",
+		"chan_2g": 6,
+		"apply": true
+	},
+	"restart": {}
+}
+EOF
+		exit 0
+		;;
+	call)
+		;;
+	*)
+		exit 1
+		;;
+esac
+
+read_ap_json() {
+	local ifc="$1" raw st ssid bssid ch freq phy he
+	raw=$(ubus call "hostapd.${ifc}" get_status 2>/dev/null)
+	if [ -n "$raw" ]; then
+		st=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"status":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+		ssid=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"ssid":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+		bssid=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"bssid":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+		ch=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"channel":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+		freq=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"freq":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+		phy=$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*"phy":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+		he=0
+		printf '%s\n' "$raw" | grep -q '"he_bss_color"' && he=1
+	else
+		st="DISABLED"
+		ssid=""
+		bssid=""
+		ch=0
+		freq=0
+		phy=""
+		he=0
+	fi
+	printf '{"iface":"%s","status":"%s","ssid":"%s","bssid":"%s","channel":%s,"freq":%s,"phy":"%s","he":%s}' \
+		"$(json_esc "$ifc")" "$(json_esc "${st:-DISABLED}")" "$(json_esc "$ssid")" \
+		"$(json_esc "$bssid")" "$(jnum "$ch")" "$(jnum "$freq")" "$(json_esc "$phy")" "$he"
+}
+
+dump_clients_json() {
+	local first=1 ifc band
+	printf '['
+	for pair in "uap0:5G" "muap0:2.4G"; do
+		ifc="${pair%%:*}"
+		band="${pair##*:}"
+		[ -d "/sys/class/net/$ifc" ] || continue
+		iw dev "$ifc" station dump 2>/dev/null | awk -v ifc="$ifc" -v band="$band" '
+			function flush() {
+				if (mac == "") return
+				printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", band, ifc, mac, sig, rxb, txb, inact
+			}
+			/^Station / {
+				flush()
+				mac = tolower($2); sig = 0; rxb = 0; txb = 0; inact = 0
+				next
+			}
+			/inactive time:/ { inact = $3 + 0; next }
+			/rx bytes:/ { rxb = $3 + 0; next }
+			/tx bytes:/ { txb = $3 + 0; next }
+			/signal:/ && !/signal avg:/ { sig = $2 + 0; next }
+			END { flush() }
+		' | while IFS="$(printf '\t')" read -r c_band c_ifc c_mac c_sig c_rxb c_txb c_inact; do
+			[ -n "$c_mac" ] || continue
+			lease=$(awk -v m="$c_mac" 'tolower($2)==m {print $3 "\t" $4; exit}' /tmp/dhcp.leases 2>/dev/null)
+			c_ip="${lease%%	*}"
+			c_host="${lease#*	}"
+			[ "$lease" = "" ] && { c_ip=""; c_host=""; }
+			[ "$c_host" = "*" ] && c_host=""
+			[ "$first" = "1" ] && first=0 || printf ','
+			printf '{"band":"%s","iface":"%s","mac":"%s","ip":"%s","hostname":"%s","signal":%s,"rx_bytes":%s,"tx_bytes":%s,"inactive_ms":%s}' \
+				"$(json_esc "$c_band")" "$(json_esc "$c_ifc")" "$(json_esc "$c_mac")" \
+				"$(json_esc "$c_ip")" "$(json_esc "$c_host")" \
+				"$(jnum "$c_sig")" "$(jnum "$c_rxb")" "$(jnum "$c_txb")" "$(jnum "$c_inact")"
+		done
+	done
+	printf ']'
+}
+
+do_status() {
+	WIFI_ENABLE=1
+	COUNTRY=CN
+	SSID_5G=CAT-Q10-5G
+	PASS_5G=1234567890
+	CHAN_5G=149
+	SSID_2G=CAT-Q10-2.4G
+	PASS_2G=1234567890
+	CHAN_2G=6
+	[ -f "$CONF" ] && . "$CONF"
+	[ -n "$WIFI_ENABLE" ] || WIFI_ENABLE=1
+
+	printf '{"ok":true,"config":{"wifi_enable":%s,"country":"%s","ssid_5g":"%s","pass_5g":"%s","chan_5g":%s,"ssid_2g":"%s","pass_2g":"%s","chan_2g":%s},"ap_5g":%s,"ap_2g":%s,"clients":%s}\n' \
+		"$(jnum "$WIFI_ENABLE")" \
+		"$(json_esc "$COUNTRY")" \
+		"$(json_esc "$SSID_5G")" \
+		"$(json_esc "$PASS_5G")" \
+		"$(jnum "$CHAN_5G")" \
+		"$(json_esc "$SSID_2G")" \
+		"$(json_esc "$PASS_2G")" \
+		"$(jnum "$CHAN_2G")" \
+		"$(read_ap_json uap0)" \
+		"$(read_ap_json muap0)" \
+		"$(dump_clients_json)"
+}
+
+trigger_restart() {
+	local en="${1:-1}"
+	(
+		sleep 1
+		/etc/init.d/q10-wifi stop >/dev/null 2>&1 || true
+		killall hostapd >/dev/null 2>&1 || true
+		[ -w /sys/class/leds/led9502:blue:wifi-b/brightness ] && echo 0 > /sys/class/leds/led9502:blue:wifi-b/brightness 2>/dev/null || true
+		[ -w /sys/class/leds/led9501:green:wifi-g/brightness ] && echo 0 > /sys/class/leds/led9501:green:wifi-g/brightness 2>/dev/null || true
+		sleep 1
+		if [ "$en" = "1" ]; then
+			/usr/sbin/q10-wifi.sh >/var/log/q10-wifi.log 2>&1
+		fi
+	) >/dev/null 2>&1 </dev/null &
+}
+
+is_safe_val() {
+	case "$1" in
+		*"'"*|*'"'*|*'$'*|*'`'*|*'\\'*) return 1 ;;
+	esac
+	return 0
+}
+
+do_save() {
+	local input wifi_enable country ssid_5g pass_5g chan_5g ssid_2g pass_2g chan_2g apply
+	input=$(cat)
+	[ -n "$input" ] || input='{}'
+	. /usr/share/libubox/jshn.sh 2>/dev/null
+	json_load "$input" 2>/dev/null
+	json_get_var wifi_enable wifi_enable
+	json_get_var country country
+	json_get_var ssid_5g ssid_5g
+	json_get_var pass_5g pass_5g
+	json_get_var chan_5g chan_5g
+	json_get_var ssid_2g ssid_2g
+	json_get_var pass_2g pass_2g
+	json_get_var chan_2g chan_2g
+	json_get_var apply apply
+
+	case "$wifi_enable" in
+		0|1) ;;
+		*) wifi_enable=1 ;;
+	esac
+
+	country=$(printf '%s' "${country:-CN}" | tr 'a-z' 'A-Z')
+	case "$country" in
+		[A-Z][A-Z]) ;;
+		*) printf '{"ok":false,"error":"国家码格式无效（需为 2 位大写字母）"}\n'; return 0 ;;
+	esac
+
+	if [ -z "$ssid_5g" ] || [ "${#ssid_5g}" -gt 32 ] || ! is_safe_val "$ssid_5g"; then
+		printf '{"ok":false,"error":"5G SSID 长度需为 1-32 位且不能含引号/反斜杠/$"}\n'; return 0
+	fi
+	if [ -z "$ssid_2g" ] || [ "${#ssid_2g}" -gt 32 ] || ! is_safe_val "$ssid_2g"; then
+		printf '{"ok":false,"error":"2.4G SSID 长度需为 1-32 位且不能含引号/反斜杠/$"}\n'; return 0
+	fi
+	if [ "${#pass_5g}" -lt 8 ] || [ "${#pass_5g}" -gt 63 ] || ! is_safe_val "$pass_5g"; then
+		printf '{"ok":false,"error":"5G 密码长度需为 8-63 位且不能含引号/反斜杠/$"}\n'; return 0
+	fi
+	if [ "${#pass_2g}" -lt 8 ] || [ "${#pass_2g}" -gt 63 ] || ! is_safe_val "$pass_2g"; then
+		printf '{"ok":false,"error":"2.4G 密码长度需为 8-63 位且不能含引号/反斜杠/$"}\n'; return 0
+	fi
+
+	case "$chan_5g" in
+		36|40|44|48|52|56|60|64|149|153|157|161) ;;
+		*) printf '{"ok":false,"error":"5G 信道无效"}\n'; return 0 ;;
+	esac
+	case "$chan_2g" in
+		1|2|3|4|5|6|7|8|9|10|11|12|13) ;;
+		*) printf '{"ok":false,"error":"2.4G 信道无效（需为 1-13）"}\n'; return 0 ;;
+	esac
+
+	cat <<EOF > "${CONF}.tmp"
+WIFI_ENABLE=${wifi_enable}
+COUNTRY=${country}
+SSID_5G=${ssid_5g}
+PASS_5G=${pass_5g}
+CHAN_5G=${chan_5g}
+SSID_2G=${ssid_2g}
+PASS_2G=${pass_2g}
+CHAN_2G=${chan_2g}
+EOF
+	mv -f "${CONF}.tmp" "$CONF"
+	sync
+
+	if [ "$apply" != "0" ]; then
+		trigger_restart "$wifi_enable"
+	fi
+	printf '{"ok":true,"restarting":%s}\n' "$([ "$apply" != "0" ] && echo true || echo false)"
+}
+
+do_restart() {
+	WIFI_ENABLE=1
+	[ -f "$CONF" ] && . "$CONF"
+	trigger_restart "${WIFI_ENABLE:-1}"
+	printf '{"ok":true,"restarting":true}\n'
+}
+
+case "$2" in
+	status) do_status ;;
+	save) do_save ;;
+	restart) do_restart ;;
+	*) printf '{"ok":false,"error":"unsupported"}\n' ;;
+esac
+exit 0

@@ -1,0 +1,20 @@
+# Firmware images & proprietary binaries (publish via GitHub Releases)
+*.ubi
+*.ubifs
+*.squashfs
+*.img
+*.bin
+*.tar.gz
+*.7z
+*.zip
+*.rar
+
+# Local backups & temp files
+backups/
+_work/
+*.bak
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

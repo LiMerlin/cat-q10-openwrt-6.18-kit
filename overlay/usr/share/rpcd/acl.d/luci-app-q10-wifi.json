@@ -1,0 +1,21 @@
+{
+	"luci-app-q10-wifi": {
+		"description": "Grant access to CAT Q10 Wi-Fi 6 configuration and status",
+		"read": {
+			"ubus": {
+				"q10-wifi": [
+					"status"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"q10-wifi": [
+					"status",
+					"save",
+					"restart"
+				]
+			}
+		}
+	}
+}

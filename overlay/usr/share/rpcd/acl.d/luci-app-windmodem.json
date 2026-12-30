@@ -1,0 +1,27 @@
+{
+ "luci-app-windmodem": {
+  "description": "Grant access to Wind Modem UI",
+  "read": {
+   "file": {
+    "/www/luci-static/resources/view/modem": [
+     "list"
+    ],
+    "/www/luci-static/resources/view/status/include": [
+     "list"
+    ]
+   },
+   "ubus": {
+    "session": [
+     "access"
+    ]
+   }
+  },
+  "write": {
+   "ubus": {
+    "session": [
+     "access"
+    ]
+   }
+  }
+ }
+}

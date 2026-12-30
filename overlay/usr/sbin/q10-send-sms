@@ -1,0 +1,76 @@
+#!/usr/bin/lua
+-- Usage: q10-send-sms <number> <utf8_text> [smsc]
+-- Encodes SMS-SUBMIT PDU (UCS2 for UTF-8/Chinese, or GSM/UCS2) and sends via /usr/sbin/q10-sms (MIPC 0x605).
+local num = arg[1]
+local text = arg[2]
+local smsc = arg[3]
+if not num or not text or #num == 0 or #text == 0 then
+	io.stderr:write("Usage: q10-send-sms <number> <text> [smsc]\n")
+	os.exit(2)
+end
+
+local function swap_bcd(digits)
+	if (#digits % 2) == 1 then digits = digits .. "F" end
+	local out = {}
+	for i = 1, #digits, 2 do
+		out[#out + 1] = digits:sub(i + 1, i + 1) .. digits:sub(i, i)
+	end
+	return table.concat(out)
+end
+
+local function get_smsc()
+	if smsc and #smsc > 0 then return smsc end
+	local p = io.popen("timeout 3 mipc_wan_cli --at_cmd_old 'AT+CSCA?' 2>/dev/null")
+	if p then
+		local s = p:read("*a") or ""
+		p:close()
+		local m = s:match('%+CSCA:%s*"(%+?%d+)"')
+		if m and #m > 0 then return m end
+	end
+	return "+8613334113200"
+end
+
+local function utf8_to_ucs2_hex(s)
+	local out = {}
+	local i, n = 1, #s
+	while i <= n do
+		local c = s:byte(i)
+		local cp
+		if c < 0x80 then
+			cp = c; i = i + 1
+		elseif c < 0xE0 then
+			cp = (c - 0xC0) * 64 + (s:byte(i + 1) - 0x80); i = i + 2
+		elseif c < 0xF0 then
+			cp = (c - 0xE0) * 4096 + (s:byte(i + 1) - 0x80) * 64 + (s:byte(i + 2) - 0x80); i = i + 3
+		else
+			cp = 0x3F; i = i + 4
+		end
+		out[#out + 1] = string.format("%04X", cp)
+	end
+	return table.concat(out)
+end
+
+local sca = get_smsc()
+local sca_ton = (sca:sub(1, 1) == "+" or sca:sub(1, 2) == "86") and "91" or "81"
+local sca_dig = sca:gsub("^%+", "")
+local sca_bcd = swap_bcd(sca_dig)
+local sca_len = 1 + (#sca_bcd / 2)
+local sca_hdr = string.format("%02X%s%s", sca_len, sca_ton, sca_bcd)
+
+local da_ton = (num:sub(1, 1) == "+") and "91" or "81"
+local da_dig = num:gsub("^%+", "")
+local da_bcd = swap_bcd(da_dig)
+local da_hdr = string.format("%02X%s%s", #da_dig, da_ton, da_bcd)
+
+local ud_hex = utf8_to_ucs2_hex(text)
+local udl = #ud_hex / 2
+if udl > 140 then
+	io.stderr:write("Text too long for single UCS2 SMS (max 70 chars)\n")
+	os.exit(2)
+end
+
+-- PDU: SCA + 11(SMS-SUBMIT+VP) + 00(MR) + DA + 00(PID) + 08(DCS=UCS2) + AA(VP) + UDL + UD
+local pdu = sca_hdr .. "1100" .. da_hdr .. "0008AA" .. string.format("%02X", udl) .. ud_hex
+print("Sending to " .. num .. " via SMSC " .. sca .. " (PDU len=" .. (#pdu / 2) .. ")")
+local rc = os.execute("/usr/sbin/q10-sms --send-pdu " .. pdu)
+if rc == 0 or rc == true then os.exit(0) else os.exit(1) end

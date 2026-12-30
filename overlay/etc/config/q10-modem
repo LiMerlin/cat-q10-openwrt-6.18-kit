@@ -1,0 +1,11 @@
+config ttl 'ttl'
+	option enabled '0'
+	option value '64'
+
+config forwarder 'sms_fwd'
+	option enabled '0'
+	option channel 'telegram'
+	option url ''
+	option token ''
+	option chat_id ''
+	option template '【Q10短信】\n发件人: {SENDER}\n时间: {TIME}\n内容: {CONTENT}'

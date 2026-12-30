@@ -1,0 +1,42 @@
+#!/bin/sh /etc/rc.common
+# Lightweight Q10 daemon: SMS PDU receiver/push (30s) + SIM hot-swap watcher (60s)
+START=97
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance q10_sms_push
+	procd_set_param command /bin/sh -c '
+		sleep 25
+		tick=0
+		while :; do
+			if grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null; then
+				lua /usr/lib/q10/q10-sms-pdu.lua poll >/dev/null 2>&1 || true
+				tick=$((tick + 1))
+				if [ $((tick % 2)) -eq 0 ]; then
+					cur=$(Q10_MIPC_TIMEOUT=5 /usr/sbin/q10-cell-cli --at_cmd AT+CIMI 2>/dev/null | grep -oE "[0-9]{14,15}" | head -n1)
+					if [ -n "$cur" ]; then
+						prev=$(cat /tmp/q10/last-imsi 2>/dev/null || true)
+						if [ -n "$prev" ] && [ "$prev" != "$cur" ]; then
+							logger -t q10-sim-watch "SIM changed: $prev -> $cur, refreshing identity and APN"
+							rm -f /tmp/q10-modem-identity.json /tmp/q10-modem-overview.json
+							if [ "$(uci -q get network.wan.auto_conf)" = "1" ]; then
+								apn=$(/usr/sbin/q10-sim-apn 2>/dev/null)
+								if [ -n "$apn" ]; then
+									uci set network.wan.apn="$apn"
+									uci commit network
+									/usr/sbin/q10-control-redial >/dev/null 2>&1 &
+								fi
+							fi
+						fi
+						mkdir -p /tmp/q10
+						printf "%s" "$cur" > /tmp/q10/last-imsi
+					fi
+				fi
+			fi
+			sleep 30
+		done
+	'
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
+}

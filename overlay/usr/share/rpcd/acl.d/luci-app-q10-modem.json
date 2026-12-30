@@ -1,0 +1,83 @@
+{
+	"luci-app-q10-modem": {
+		"description": "Grant access to Q10 Native LuCI Baseband Management (Open-Source Control + Voice + SMS)",
+		"read": {
+			"ubus": {
+				"q10": [
+					"call_status",
+					"records",
+					"sms_list",
+					"radio",
+					"control_status",
+					"presets"
+				],
+				"q10-modem": [
+					"overview",
+					"get_locks",
+					"get_network",
+					"get_sms_meta",
+					"plmn_scan_status",
+					"get_diag"
+				],
+				"dlink-cellular": [
+					"summary",
+					"diag_checks"
+				],
+				"rg500l-panel": [
+					"overview"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"q10": [
+					"call_status",
+					"dial",
+					"answer",
+					"hangup",
+					"dtmf",
+					"voice",
+					"records",
+					"sms_list",
+					"sms_send",
+					"sms_delete",
+					"sms_poll",
+					"radio",
+					"control_status",
+					"rat_set",
+					"set_bands",
+					"reset_bands",
+					"lock_cell",
+					"reset_cell",
+					"redial",
+					"presets",
+					"at"
+				],
+				"q10-modem": [
+					"overview",
+					"at_exec",
+					"radio_action",
+					"get_network",
+					"set_apn",
+					"set_wan_apn",
+					"set_ttl",
+					"sim_pin",
+					"set_imei",
+					"get_sms_meta",
+					"set_smsc",
+					"save_forwarder",
+					"test_forwarder",
+					"plmn_scan_start",
+					"plmn_scan_status",
+					"set_plmn",
+					"save_traffic_plan",
+					"get_diag"
+				],
+				"dlink-cellular": [
+					"wan_redial",
+					"airplane_set"
+				]
+			}
+		}
+	}
+}

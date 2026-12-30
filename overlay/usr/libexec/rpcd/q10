@@ -1,0 +1,103 @@
+#!/bin/sh
+# Unified Q10 RPCD backend: Voice/SMS + COMPAL-Q10-MT6890-OPENWRT612 open-source baseband control
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"call_status": {"mode": "str"},
+	"dial": {"number": "str"},
+	"answer": {},
+	"hangup": {},
+	"dtmf": {"key": "str"},
+	"voice": {"op": "str", "token": "str", "pcm": "str"},
+	"records": {"kind": "str", "op": "str", "id": "str"},
+	"sms_list": {},
+	"sms_send": {"number": "str", "text": "str"},
+	"sms_delete": {"id": "str"},
+	"sms_poll": {},
+	"radio": {},
+	"control_status": {},
+	"rat_set": {"mode": "str"},
+	"set_bands": {"lte": "str", "nr": "str"},
+	"reset_bands": {},
+	"lock_cell": {"rat": 0, "arfcn": 0, "pci": 0},
+	"reset_cell": {},
+	"redial": {},
+	"presets": {},
+	"at": {"command": "str"}
+}
+EOF
+		exit 0
+		;;
+	call)
+		mkdir -p /tmp/q10 /etc/q10
+		case "$2" in
+			call_status) exec lua /usr/lib/q10/q10-call.lua status ;;
+			dial) exec lua /usr/lib/q10/q10-call.lua dial ;;
+			answer) exec lua /usr/lib/q10/q10-call.lua answer ;;
+			hangup) exec lua /usr/lib/q10/q10-call.lua hangup ;;
+			dtmf) exec lua /usr/lib/q10/q10-call.lua dtmf ;;
+			voice) exec lua /usr/lib/q10/q10-voice.lua ;;
+			records) exec lua /usr/lib/q10/q10-call.lua records ;;
+			sms_list) exec lua /usr/lib/q10/q10-sms.lua list ;;
+			sms_send) exec lua /usr/lib/q10/q10-sms.lua send ;;
+			sms_delete) exec lua /usr/lib/q10/q10-sms-pdu.lua delete ;;
+			sms_poll) exec lua /usr/lib/q10/q10-sms-pdu.lua poll ;;
+			radio) exec /usr/sbin/q10-radio-status ;;
+			control_status) exec lua /usr/lib/q10/q10-control.lua status ;;
+			rat_set) exec lua /usr/lib/q10/q10-control.lua rat ;;
+			set_bands) exec lua /usr/lib/q10/q10-control.lua bands ;;
+			reset_bands) exec lua /usr/lib/q10/q10-control.lua reset_bands ;;
+			lock_cell) exec lua /usr/lib/q10/q10-control.lua cell ;;
+			reset_cell) exec lua /usr/lib/q10/q10-control.lua reset_cell ;;
+			redial)
+				/usr/sbin/q10-control-redial >/tmp/q10/control-redial.log 2>&1 </dev/null &
+				echo '{"ok":true,"message":"已触发重新拨号"}'
+				;;
+			presets)
+				cat <<'EOF'
+{"commands":[
+{"group":"模组与SIM","label":"模组信息","command":"ATI","note":"型号与固件版本"},
+{"group":"模组与SIM","label":"查询 IMEI","command":"AT+EGMR=0,7","note":"读取模组 IMEI"},
+{"group":"模组与SIM","label":"查询 IMSI","command":"AT+CIMI","note":"读取 SIM IMSI"},
+{"group":"模组与SIM","label":"查询 ICCID","command":"AT+CCID","note":"读取 SIM ICCID"},
+{"group":"模组与SIM","label":"SIM PIN 状态","command":"AT+CPIN?","note":"SIM 卡锁状态"},
+{"group":"模组与SIM","label":"PIN/PUK 剩余次数","command":"AT+EPINC","note":"pin1,pin2,puk1,puk2"},
+{"group":"信号与小区","label":"信号质量 CSQ","command":"AT+CSQ","note":"RSSI 强度"},
+{"group":"信号与小区","label":"扩展信号 CESQ","command":"AT+CESQ","note":"MTK 9字段扩展信号"},
+{"group":"信号与小区","label":"服务与邻区 ECELL","command":"AT+ECELL","note":"服务小区与邻区测量"},
+{"group":"信号与小区","label":"载波聚合 EDMF 6,4","command":"AT+EDMFAPP=6,4","note":"PCC/SCC 载波与带宽"},
+{"group":"信号与小区","label":"发射功率 EDMF 6,10","command":"AT+EDMFAPP=6,10","note":"载波发射功率"},
+{"group":"锁频与制式","label":"当前频段掩码","command":"AT+EPBSEH?","note":"查询当前生效频段位图"},
+{"group":"锁频与制式","label":"硬件支持频段","command":"AT+EPBSEH=?","note":"查询硬件支持频段位图"},
+{"group":"锁频与制式","label":"网络制式 ERAT","command":"AT+ERAT?","note":"当前接入与制式偏好"},
+{"group":"锁频与制式","label":"5G 选项 E5GOPT","command":"AT+E5GOPT?","note":"SA/NSA 选项"},
+{"group":"锁频与制式","label":"小区锁定状态","command":"AT+EMMCHLCK?","note":"查询锁小区状态"},
+{"group":"网络与诊断","label":"运营商 COPS","command":"AT+COPS?","note":"当前注册运营商"},
+{"group":"网络与诊断","label":"APN 列表","command":"AT+CGDCONT?","note":"PDP 上下文配置"},
+{"group":"网络与诊断","label":"模组温度","command":"AT+QTEMP","note":"基带传感器温度"},
+{"group":"网络与诊断","label":"最近失败原因","command":"AT+CEER","note":"呼叫/注册失败原因"}
+]}
+EOF
+				;;
+			at)
+				lua -e '
+					local json = require("luci.jsonc")
+					local a = json.parse(io.read("*a") or "") or {}
+					local cmd = tostring(a.command or ""):gsub("^%s+",""):gsub("%s+$","")
+					if not cmd:match("^[Aa][Tt]") then
+						print(json.stringify({ok=false,error="请输入有效的 AT 命令"}))
+						return
+					end
+					local q = "'"'"'" .. cmd:gsub("'"'"'", "'"'"'\\'"'"''"'"'") .. "'"'"'"
+					local f = io.popen("Q10_MIPC_TIMEOUT=10 /usr/sbin/q10-cell-cli --at_cmd " .. q .. " 2>&1")
+					local s = f and f:read("*a") or ""
+					if f then f:close() end
+					s = s:gsub("\r",""):gsub("^AT response:\n?","")
+					print(json.stringify({ok=true,command=cmd,response=s}))
+				'
+				;;
+			*) echo '{"error":"unsupported"}' ;;
+		esac
+		;;
+esac

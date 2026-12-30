@@ -1,0 +1,98 @@
+{%
+	import { getuid, getspnam } from 'luci.core';
+	import { stat } from 'fs';
+
+	const boardinfo = ubus.call('system', 'board');
+	const hostname = striptags(boardinfo?.hostname ?? 'CAT-Q10');
+	const page_path = length(ctx.path) > length(ctx.request_path) ? ctx.path : ctx.request_path;
+	const css_st = stat('/www' + media + '/cascade.css');
+	const css_ver = css_st ? sprintf('%d-%d', css_st.mtime, css_st.size) : '1';
+
+	http.prepare_content('text/html; charset=UTF-8');
+-%}
+<!DOCTYPE html>
+<html lang="{{ dispatcher.lang }}">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<meta name="apple-mobile-web-app-capable" content="yes">
+	<meta name="apple-mobile-web-app-status-bar-style" content="default">
+	<meta name="darkreader-lock">
+	<title>{{ hostname }}{{ node?.title ? ` · ${striptags(node.title)}` : '' }} · LuCI</title>
+	<link rel="stylesheet" href="{{ media }}/cascade.css?v={{ css_ver }}">
+	{% if (node?.css): %}
+	<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">
+	{% endif -%}
+	{% if (css): %}
+	<style title="text/css">{{ css }}</style>
+	{% endif -%}
+	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ version.luciversion }}"></script>
+	<script src="{{ resource }}/cbi.js?v={{ version.luciversion }}"></script>
+	<script src="{{ resource }}/luci.js?v={{ version.luciversion }}"></script>
+</head>
+<body class="lang_{{ dispatcher.lang }} {% if (ctx.authsession): %}logged-in{% endif %}" data-page="{{ entityencode(join('-', page_path), true) }}">
+<a class="ah-skip-link" href="#maincontent">{{ _('Skip to content') }}</a>
+
+{% if (!blank_page): %}
+<div class="ah-app">
+	<div class="ah-backdrop" id="ah-backdrop" aria-hidden="true"></div>
+
+	<aside class="ah-sidebar ah-glass" id="mainmenu" aria-label="{{ _('Navigation') }}">
+		<div class="ah-sidebar-head">
+			<a class="ah-sidebar-brand" href="{{ dispatcher.build_url('admin') }}">
+				<span class="ah-brand-mark" aria-hidden="true">
+					<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="8" width="20" height="12" rx="3"/><path d="M6 8V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v3"/><path d="M6 14h.01M10 14h.01"/></svg>
+				</span>
+				<span>{{ hostname }}</span>
+			</a>
+			<button class="ah-btn ah-btn-icon ah-close-btn" type="button" id="ah-close-btn" aria-label="{{ _('Close') }}">
+				<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+			</button>
+		</div>
+		<div id="ah-sidebar-nav" class="ah-sidebar-scroll"></div>
+	</aside>
+
+	<div class="ah-main">
+		<header class="ah-toolbar ah-glass">
+			<button class="ah-btn ah-btn-icon ah-menu-btn" type="button" id="ah-menu-btn" aria-label="{{ _('Navigation') }}" aria-controls="mainmenu" aria-expanded="false">
+				<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+			</button>
+			<div class="ah-toolbar-title" id="ah-toolbar-title">{{ node?.title ? striptags(node.title) : hostname }}</div>
+			<div class="ah-toolbar-spacer"></div>
+			<div class="ah-toolbar-actions">
+				<div id="indicators" class="ah-indicators"></div>
+				<button class="ah-btn ah-btn-plain" type="button" id="ah-refresh-btn" title="刷新页面" onclick="window.location.reload()">
+					<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+					<span class="ah-hide-xs">刷新</span>
+				</button>
+			</div>
+		</header>
+
+		<main class="ah-content" id="maincontent" tabindex="-1">
+			<div class="ah-content-inner">
+				{%- if (getuid() == 0 && getspnam('root')?.pwdp === ''): -%}
+				<div class="alert-message warning">
+					<h4>{{ _('No password set!') }}</h4>
+					<p>{{ _('There is no password set on this router. Please configure a root password to protect the web interface.') }}</p>
+					{% if (dispatcher.lookup('admin/system/admin')): %}
+					<div class="right"><a class="btn cbi-button-apply" href="{{ dispatcher.build_url('admin/system/admin') }}">{{ _('Go to password configuration...') }}</a></div>
+					{% endif %}
+				</div>
+				{%- endif -%}
+
+				{%- if (boardinfo?.rootfs_type == 'initramfs'): -%}
+				<div class="alert-message warning">
+					<h4>{{ _('System running in recovery (initramfs) mode.') }}</h4>
+					<p>{{ _('No changes to settings will be stored and are lost after rebooting. This mode should only be used to install a firmware upgrade') }}</p>
+				</div>
+				{%- endif -%}
+
+				<noscript>
+					<div class="alert-message warning">
+						<h4>{{ _('JavaScript required!') }}</h4>
+						<p>{{ _('You must enable JavaScript in your browser or LuCI will not work properly.') }}</p>
+					</div>
+				</noscript>
+
+				<div id="tabmenu" style="display:none"></div>
+{% endif %}

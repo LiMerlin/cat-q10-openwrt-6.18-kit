@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# Restore saved Q10 band/cell locks after modem md1:4 is ready
+START=96
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	[ "$(uci -q get q10-modem.control.restore_on_boot)" = "0" ] && return 0
+	[ -s /etc/q10/radio-control.json ] || return 0
+	procd_open_instance q10_modem_restore
+	procd_set_param command /bin/sh -c '
+		n=0
+		while [ "$n" -lt 60 ]; do
+			grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null && break
+			sleep 2
+			n=$((n + 2))
+		done
+		grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || exit 0
+		sleep 3
+		out=$(lua /usr/lib/q10/q10-control.lua restore 2>&1)
+		logger -t q10-modem-restore "restore result: $out"
+	'
+	procd_close_instance
+}

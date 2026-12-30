@@ -1,0 +1,1224 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+const MIPC = '/usr/bin/mipc_wan_cli';
+const LOCK_FILE = '/var/lock/q10-mipc.lock';
+const CACHE_FILE = '/tmp/q10-modem-overview.json';
+const IDENT_FILE = '/tmp/q10-modem-identity.json';
+const TRAFFIC_FILE = '/data/q10-traffic.json';
+const CTRL_FILE = '/etc/q10-modem-control.json';
+const CACHE_TTL = 4;
+const IDENT_TTL = 300;
+
+function shell_quote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+function read_file(path, def) {
+	let f = fs.open(path, 'r');
+	if (!f) return def;
+	let d = f.read('all');
+	f.close();
+	return trim(d ?? '');
+}
+
+function write_file(path, content) {
+	let tmp = path + '.tmp';
+	let f = fs.open(tmp, 'w');
+	if (!f) return false;
+	f.write(content);
+	f.close();
+	return fs.rename(tmp, path);
+}
+
+function run_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all');
+	p.close();
+	return out ?? '';
+}
+
+function at_raw(cmd) {
+	let scmd = sprintf('Q10_MIPC_TIMEOUT=10 /usr/sbin/q10-cell-cli --at_cmd %s 2>/dev/null',
+		shell_quote(cmd));
+	let out = run_cmd(scmd);
+	out = replace(out, /\r/g, '');
+	out = replace(out, /^AT response:\n?/, '');
+	return trim(out);
+}
+
+function at_lines(cmd) {
+	let raw = at_raw(cmd);
+	let res = [];
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (line == '' || line == 'OK' || line == 'ERROR' || index(line, '+CME ERROR') == 0)
+			continue;
+		push(res, line);
+	}
+	return res;
+}
+
+function lte_freq_mhz(a) {
+	a = int(a);
+	const tbl = [
+		[0,599,2110],[600,1199,1930],[1200,1949,1805],[1950,2399,2110],[2400,2649,869],
+		[2750,3449,2620],[3450,3799,925],[5010,5179,729],[5180,5279,746],[5730,5849,734],
+		[6150,6449,791],[8040,8689,1930],[8690,9039,859],[9210,9659,758],[9920,10359,1452],
+		[36200,36349,2010],[37750,38249,2570],[38250,38649,1880],[38650,39649,2300],
+		[39650,41589,2496],[41590,43589,3400],[43590,45589,3600],[55240,56739,3550],[66436,67335,2110]
+	];
+	for (let r in tbl) {
+		if (a >= r[0] && a <= r[1]) return r[2] + (a - r[0]) * 0.1;
+	}
+	return null;
+}
+
+function nr_freq_mhz(a) {
+	a = int(a);
+	if (a >= 0 && a < 600000) return a * 0.005;
+	if (a >= 600000 && a <= 2016666) return 3000.0 + (a - 600000) * 0.015;
+	if (a > 2016666 && a <= 3279165) return 24250.08 + (a - 2016667) * 0.06;
+	return null;
+}
+
+function trigger_soft_redial() {
+	run_cmd('(sleep 4; ifdown wan >/dev/null 2>&1; sleep 2; ifup wan >/dev/null 2>&1) >/dev/null 2>&1 &');
+}
+
+function read_ctrl() {
+	let raw = read_file(CTRL_FILE, '');
+	return raw ? (json(raw) ?? {}) : {};
+}
+
+function save_ctrl(obj) {
+	return write_file(CTRL_FILE, sprintf('%J', obj));
+}
+
+function lte_band_from_earfcn(a) {
+	a = int(a);
+	if (a >= 0 && a <= 599) return 1;
+	if (a >= 600 && a <= 1199) return 2;
+	if (a >= 1200 && a <= 1949) return 3;
+	if (a >= 1950 && a <= 2399) return 4;
+	if (a >= 2400 && a <= 2649) return 5;
+	if (a >= 2750 && a <= 3449) return 7;
+	if (a >= 3450 && a <= 3799) return 8;
+	if (a >= 5010 && a <= 5179) return 12;
+	if (a >= 5180 && a <= 5279) return 13;
+	if (a >= 5730 && a <= 5849) return 17;
+	if (a >= 6150 && a <= 6449) return 20;
+	if (a >= 8040 && a <= 8689) return 25;
+	if (a >= 8690 && a <= 9039) return 26;
+	if (a >= 9210 && a <= 9659) return 28;
+	if (a >= 36200 && a <= 36349) return 34;
+	if (a >= 37750 && a <= 38249) return 38;
+	if (a >= 38250 && a <= 38649) return 39;
+	if (a >= 38650 && a <= 39649) return 40;
+	if (a >= 39650 && a <= 41589) return 41;
+	if (a >= 41590 && a <= 43589) return 42;
+	if (a >= 43590 && a <= 45589) return 43;
+	if (a >= 55240 && a <= 56739) return 48;
+	if (a >= 66436 && a <= 67335) return 66;
+	return 0;
+}
+
+function nr_band_from_arfcn(a) {
+	a = int(a);
+	if (a >= 422000 && a <= 434000) return 1;
+	if (a >= 361000 && a <= 376000) return 3;
+	if (a >= 173800 && a <= 178800) return 5;
+	if (a >= 524000 && a <= 538000) return 7;
+	if (a >= 185000 && a <= 192000) return 8;
+	if (a >= 151600 && a <= 160600) return 28;
+	if (a >= 499200 && a <= 537999) return 41;
+	if (a >= 620000 && a <= 680000) return 78;
+	if (a >= 693334 && a <= 733333) return 79;
+	if (a >= 620000 && a <= 653333) return 77;
+	return 0;
+}
+
+function plmn_name(plmn) {
+	const map = {
+		'46000': '中国移动 (CMCC)', '46002': '中国移动 (CMCC)', '46004': '中国移动 (CMCC)', '46007': '中国移动 (CMCC)', '46008': '中国移动 (CMCC)',
+		'46001': '中国联通 (CUCC)', '46006': '中国联通 (CUCC)', '46009': '中国联通 (CUCC)',
+		'46003': '中国电信 (CTCC)', '46005': '中国电信 (CTCC)', '46011': '中国电信 (CTCC)',
+		'46015': '中国广电 (CBN)'
+	};
+	return map[plmn] ?? (plmn ? ('PLMN ' + plmn) : '未知运营商');
+}
+
+function act_name(act) {
+	act = int(act);
+	if (act == 11 || act == 12 || act == 13) return '5G NR';
+	if (act == 7) return '4G LTE';
+	if (act == 2 || act == 4 || act == 5 || act == 6) return '3G WCDMA';
+	if (act == 0 || act == 3) return '2G GSM';
+	return '未知';
+}
+
+function parse_ecell(raw) {
+	let cells = [];
+	let m = match(raw, /\+ECELL:\s*(\d+),(.*)/);
+	if (!m) return cells;
+	let parts = split(m[2], ',');
+	// Each cell record in MTK AT+ECELL has 15 fields
+	for (let i = 0; i + 14 < length(parts); i += 15) {
+		let act = int(parts[i]);
+		let cid = replace(parts[i+1] ?? '', /"/g, '');
+		let tac = replace(parts[i+2] ?? '', /"/g, '');
+		let mcc = parts[i+3] ?? '';
+		let mnc = parts[i+4] ?? '';
+		let pci = int(parts[i+5]);
+		let sig1 = int(parts[i+6]);
+		let sig2 = int(parts[i+7]);
+		let ext1 = int(parts[i+11]);
+		let arfcn = int(parts[i+14]);
+
+		let is_nr = (act == 11 || act == 12 || act == 13);
+		let rsrp = null, rsrq = null, sinr = null, band = 0;
+
+		if (is_nr) {
+			rsrp = sig1 - 157;
+			rsrq = (sig2 - 90) / 2.0;
+			sinr = (ext1 - 48) * 0.5;
+			band = nr_band_from_arfcn(arfcn);
+		} else if (act == 7) {
+			rsrp = sig1 - 141;
+			rsrq = (sig2 / 2.0) - 19.5;
+			if (ext1 > 0 && ext1 < 255) sinr = (ext1 - 48) * 0.5;
+			band = lte_band_from_earfcn(arfcn);
+		}
+
+		if (rsrp != null && (rsrp < -160 || rsrp > -30)) rsrp = null;
+		if (rsrq != null && (rsrq < -45 || rsrq > 0)) rsrq = null;
+		if (sinr != null && (sinr < -35 || sinr > 50)) sinr = null;
+
+		push(cells, {
+			serving: (i == 0),
+			act: act,
+			rat: is_nr ? '5G NR' : (act == 7 ? '4G LTE' : ('RAT ' + act)),
+			cid: cid,
+			tac: tac,
+			plmn: mcc + mnc,
+			pci: pci,
+			arfcn: arfcn,
+			band: band,
+			freq_mhz: is_nr ? nr_freq_mhz(arfcn) : (act == 7 ? lte_freq_mhz(arfcn) : null),
+			rsrp: rsrp,
+			rsrq: rsrq,
+			sinr: sinr
+		});
+	}
+	return cells;
+}
+
+function parse_edmf_carriers(raw4, raw10) {
+	let carriers = [];
+	const bw_map = ['1.4M', '3M', '5M', '10M', '15M', '20M', '25M', '30M', '40M', '50M', '60M', '80M', '90M', '100M'];
+	let pwr_map = {};
+	for (let line in split(raw10 ?? '', '\n')) {
+		let m = match(line, /\+EDMFAPP:\s*6,10,"([^"]+)",([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,\r\n]*)/);
+		if (m) {
+			pwr_map[m[1]] = { tx_power: int(m[7]) };
+		}
+	}
+	for (let line in split(raw4 ?? '', '\n')) {
+		let m = match(line, /\+EDMFAPP:\s*6,4,"([^"]+)",(\d+),(\d+),(\d+),(\d+),(\d+)/);
+		if (m) {
+			let role = m[1];
+			let is_nr = (index(role, 'NR') >= 0);
+			let bw_dl = bw_map[int(m[5])] ?? (m[5] + '');
+			let bw_ul = bw_map[int(m[6])] ?? (m[6] + '');
+			push(carriers, {
+				role: role,
+				is_nr: is_nr,
+				band: int(m[2]),
+				pci: int(m[3]),
+				arfcn: int(m[4]),
+				freq_mhz: is_nr ? nr_freq_mhz(int(m[4])) : lte_freq_mhz(int(m[4])),
+				bw_dl: bw_dl,
+				bw_ul: bw_ul,
+				tx_power: pwr_map[role] ? pwr_map[role].tx_power : null
+			});
+		}
+	}
+	return carriers;
+}
+
+function parse_qtemp(raw) {
+	let temps = [];
+	for (let line in split(raw ?? '', '\n')) {
+		let m = match(line, /\+QTEMP:"([^"]+)","([^"]+)"/);
+		if (m && m[1] != '' && m[2] != '0.0' && m[2] != '0') {
+			push(temps, { name: m[1], temp: +m[2] });
+		}
+	}
+	return temps;
+}
+
+function get_wan_net() {
+	let dev = trim(run_cmd("ip route show default 2>/dev/null | awk '/dev ccmni/{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'"));
+	if (!dev)
+		dev = trim(run_cmd("ip -br addr show 2>/dev/null | awk '/^ccmni[0-9]+/ && $3!=\"\"{print $1; exit}'"));
+	let info = { dev: dev || 'ccmni1', ipv4: '', ipv6: '', gw: '', rx_bytes: 0, tx_bytes: 0 };
+	if (dev) {
+		info.ipv4 = trim(run_cmd(sprintf("ip -4 -o addr show dev %s 2>/dev/null | awk '{print $4; exit}'", shell_quote(dev))));
+		info.ipv6 = trim(run_cmd(sprintf("ip -6 -o addr show dev %s scope global 2>/dev/null | awk '{print $4; exit}'", shell_quote(dev))));
+		info.gw = trim(run_cmd(sprintf("ip route show default dev %s 2>/dev/null | awk '{print $3; exit}'", shell_quote(dev))));
+		info.rx_bytes = int(read_file('/sys/class/net/' + dev + '/statistics/rx_bytes', '0'));
+		info.tx_bytes = int(read_file('/sys/class/net/' + dev + '/statistics/tx_bytes', '0'));
+	}
+	return info;
+}
+
+function mask_to_bands(hexstr) {
+	let bands = [];
+	hexstr = replace(uc(hexstr ?? ''), /[^0-9A-F]/g, '');
+	let words = length(hexstr) / 8;
+	for (let w = 0; w < words; w++) {
+		let chunk = substr(hexstr, w * 8, 8);
+		let val = hex(chunk);
+		for (let b = 0; b < 32; b++) {
+			if ((val & (1 << b)) != 0)
+				push(bands, w * 32 + b + 1);
+		}
+	}
+	return bands;
+}
+
+function bands_to_mask(bands, num_words) {
+	let words = [];
+	for (let w = 0; w < num_words; w++) push(words, 0);
+	for (let b in bands) {
+		b = int(b);
+		if (b < 1 || b > num_words * 32) continue;
+		let w = int((b - 1) / 32);
+		let bit = (b - 1) % 32;
+		words[w] = words[w] | (1 << bit);
+	}
+	let out = '';
+	for (let w = 0; w < num_words; w++) {
+		out += sprintf('%08X', words[w] & 0xFFFFFFFF);
+	}
+	return out;
+}
+
+function parse_epbseh(raw) {
+	let m = match(raw ?? '', /\+EPBSEH:\s*"([^"]+)","([^"]+)","([^"]+)","([^"]+)"/);
+	if (!m) return null;
+	let m5 = match(raw ?? '', /\+EPBSEH:\s*"[^"]+","[^"]+","[^"]+","[^"]+","([^"]+)"/);
+	return {
+		gsm: m[1],
+		umts: m[2],
+		lte_mask: m[3],
+		nr_sa_mask: m[4],
+		nr_nsa_mask: m5 ? m5[1] : m[4],
+		lte_bands: mask_to_bands(m[3]),
+		nr_bands: mask_to_bands(m[4])
+	};
+}
+
+function update_traffic_usage(imsi, rx_b, tx_b) {
+	let ctx = uci.cursor();
+	let plan_gb = +(ctx.get('q10-modem', 'traffic', 'plan_gb') ?? '0');
+	let reset_day = int(ctx.get('q10-modem', 'traffic', 'reset_day') ?? '1');
+	let warn_pct = int(ctx.get('q10-modem', 'traffic', 'warn_pct') ?? '80');
+	if (reset_day < 1 || reset_day > 28) reset_day = 1;
+
+	let d = localtime();
+	let y = d.year, m = d.mon;
+	if (d.mday < reset_day) {
+		m -= 1;
+		if (m < 1) { m = 12; y -= 1; }
+	}
+	let cycle_key = sprintf('%04d-%02d-%02d', y, m, reset_day);
+	let key = (imsi && length(imsi) >= 5) ? imsi : 'default';
+
+	let raw = read_file(TRAFFIC_FILE, '');
+	let db = raw ? (json(raw) ?? {}) : {};
+	let rec = db[key];
+	let cur_tot = (rx_b ?? 0) + (tx_b ?? 0);
+
+	if (!rec || rec.cycle_key != cycle_key) {
+		rec = { cycle_key: cycle_key, last_tot: cur_tot, used_bytes: cur_tot };
+	} else {
+		let delta = (cur_tot >= rec.last_tot) ? (cur_tot - rec.last_tot) : cur_tot;
+		rec.used_bytes = (rec.used_bytes ?? 0) + delta;
+		rec.last_tot = cur_tot;
+	}
+	db[key] = rec;
+	write_file(TRAFFIC_FILE, sprintf('%J', db));
+
+	let pct = (plan_gb > 0) ? (rec.used_bytes / (plan_gb * 1073741824.0) * 100.0) : 0;
+	return {
+		cycle_key: cycle_key,
+		plan_gb: plan_gb,
+		reset_day: reset_day,
+		warn_pct: warn_pct,
+		used_bytes: rec.used_bytes,
+		pct: pct,
+		warn: (plan_gb > 0 && pct >= warn_pct)
+	};
+}
+
+function do_save_traffic_plan(args) {
+	let ctx = uci.cursor();
+	ctx.set('q10-modem', 'traffic', 'traffic');
+	ctx.set('q10-modem', 'traffic', 'plan_gb', '' + (args.plan_gb ?? 0));
+	ctx.set('q10-modem', 'traffic', 'reset_day', '' + int(args.reset_day ?? 1));
+	ctx.set('q10-modem', 'traffic', 'warn_pct', '' + int(args.warn_pct ?? 80));
+	ctx.commit('q10-modem');
+	if (args.reset_used) fs.unlink(TRAFFIC_FILE);
+	fs.unlink(CACHE_FILE);
+	return { ok: true };
+}
+
+function get_sys_temps() {
+	let temps = [];
+	let tz = fs.glob('/sys/class/thermal/thermal_zone*') ?? [];
+	for (let z in tz) {
+		let t = read_file(z + '/type', '');
+		let v = int(read_file(z + '/temp', '0'));
+		if (t && v > 0) push(temps, { name: t, temp: v / 1000.0 });
+	}
+	return temps;
+}
+
+function get_static_identity(force) {
+	let now = time();
+	if (!force) {
+		let st = fs.stat(IDENT_FILE);
+		if (st && (now - st.mtime) < IDENT_TTL) {
+			let raw = read_file(IDENT_FILE, '');
+			let obj = raw ? json(raw) : null;
+			if (obj && obj.imei && index(obj.imei, 'ERROR') < 0) return obj;
+		}
+	}
+	let ati = at_lines('ATI');
+	let imei_l = at_lines('AT+CGSN');
+	let imsi_l = at_lines('AT+CIMI');
+	let iccid_l = at_lines('AT+CCID');
+	let eusim = at_raw('AT+EUSIM?');
+
+	let model = length(ati) >= 2 ? ati[1] : 'RG500L-EU';
+	let revision = '';
+	for (let l in ati) {
+		let rm = match(l, /Revision:\s*(.+)/);
+		if (rm) revision = trim(rm[1]);
+	}
+	let iccid = '';
+	if (length(iccid_l) > 0) {
+		let cm = match(iccid_l[0], /\+CCID:\s*([0-9A-Za-z]+)/);
+		iccid = cm ? cm[1] : iccid_l[0];
+	}
+	let sim_slot = 1;
+	let um = match(eusim, /\+EUSIM:\s*(\d+)/);
+	if (um) sim_slot = int(um[1]);
+
+	let ident = {
+		model: model,
+		revision: revision,
+		imei: length(imei_l) > 0 ? imei_l[0] : '',
+		imsi: length(imsi_l) > 0 ? imsi_l[0] : '',
+		iccid: iccid,
+		sim_slot: sim_slot
+	};
+	if (ident.imei && index(ident.imei, 'ERROR') < 0)
+		write_file(IDENT_FILE, sprintf('%J', ident));
+	return ident;
+}
+
+function do_overview(force) {
+	let now = time();
+	let md_state = read_file('/sys/kernel/ccci/boot', 'unknown');
+	let md_ready = (index(md_state, 'md1:4') >= 0);
+
+	// Short-circuit immediately when modem baseband is not in md1:4 (avoids AT hangs & CME ERROR: 6666)
+	if (!md_ready) {
+		return {
+			ok: true,
+			md_ready: false,
+			ts: now,
+			md_state: md_state,
+			device: {
+				model: 'RG500L-EU',
+				revision: '',
+				imei: '-',
+				imsi: '-',
+				iccid: '-',
+				sim_state: '基带未就绪 (' + md_state + ')',
+				sim_slot: 1,
+				cfun: 0
+			},
+			register: {
+				registered: false,
+				roaming: false,
+				stat: 0,
+				plmn: '',
+				operator: '基带异常 / 等待就绪',
+				act: 0,
+				rat: '-'
+			},
+			signal: { csq: null, rssi: null, rsrp: null, rsrq: null, sinr: null },
+			serving: null,
+			cells: [],
+			carriers: [],
+			temps: get_sys_temps(),
+			wan: get_wan_net()
+		};
+	}
+
+	if (!force) {
+		let st = fs.stat(CACHE_FILE);
+		if (st && (now - st.mtime) < CACHE_TTL) {
+			let cached = read_file(CACHE_FILE, '');
+			if (cached) {
+				let obj = json(cached);
+				if (obj && obj.md_ready !== false) return obj;
+			}
+		}
+	}
+
+	let ident = get_static_identity(false);
+	let cpin_l = at_lines('AT+CPIN?');
+	let cfun_l = at_lines('AT+CFUN?');
+	let csq_l = at_lines('AT+CSQ');
+	let cops_l = at_lines('AT+COPS?');
+	let c5g = at_raw('AT+C5GREG?');
+	let cereg = at_raw('AT+CEREG?');
+	let ecell = at_raw('AT+ECELL');
+	let edmf4 = at_raw('AT+EDMFAPP=6,4');
+	let edmf10 = at_raw('AT+EDMFAPP=6,10');
+
+	let sim_state = 'UNKNOWN';
+	if (length(cpin_l) > 0) {
+		let sm = match(cpin_l[0], /\+CPIN:\s*(.+)/);
+		sim_state = sm ? trim(sm[1]) : cpin_l[0];
+	}
+
+	let cfun = 1;
+	if (length(cfun_l) > 0) {
+		let fm = match(cfun_l[0], /\+CFUN:\s*(\d+)/);
+		if (fm) cfun = int(fm[1]);
+	}
+
+	let csq = null, rssi = null;
+	if (length(csq_l) > 0) {
+		let qm = match(csq_l[0], /\+CSQ:\s*(\d+),/);
+		if (qm) {
+			let v = int(qm[1]);
+			if (v >= 0 && v <= 31) {
+				csq = v;
+				rssi = -113 + 2 * v;
+			}
+		}
+	}
+
+	let plmn = '', act = 0;
+	if (length(cops_l) > 0) {
+		let om = match(cops_l[0], /"(\d+)",(\d+)/);
+		if (om) { plmn = om[1]; act = int(om[2]); }
+	}
+
+	let reg_stat = 0;
+	let rm5 = match(c5g, /\+C5GREG:\s*\d+,(\d+)/);
+	let rm4 = match(cereg, /\+CEREG:\s*\d+,(\d+)/);
+	if (rm5 && (rm5[1] == '1' || rm5[1] == '5')) reg_stat = int(rm5[1]);
+	else if (rm4 && (rm4[1] == '1' || rm4[1] == '5')) reg_stat = int(rm4[1]);
+	else if (rm4) reg_stat = int(rm4[1]);
+	else if (rm5) reg_stat = int(rm5[1]);
+
+	let cells = parse_ecell(ecell);
+	let carriers = parse_edmf_carriers(edmf4, edmf10);
+	let serving = length(cells) > 0 ? cells[0] : null;
+	let temps = get_sys_temps();
+	let wan = get_wan_net();
+
+	let ctx = uci.cursor();
+	let data_enabled = (ctx.get('network', 'wan', 'disabled') != '1');
+	let restore_on_boot = (ctx.get('q10-modem', 'control', 'restore_on_boot') != '0');
+	let traffic = update_traffic_usage(ident.imsi, wan.rx_bytes, wan.tx_bytes);
+
+	let res = {
+		ok: true,
+		md_ready: true,
+		data_enabled: data_enabled,
+		restore_on_boot: restore_on_boot,
+		traffic: traffic,
+		ts: now,
+		md_state: md_state,
+		device: {
+			model: ident.model,
+			revision: ident.revision,
+			imei: ident.imei,
+			imsi: ident.imsi,
+			iccid: ident.iccid,
+			sim_state: sim_state,
+			sim_slot: ident.sim_slot,
+			cfun: cfun
+		},
+		register: {
+			registered: (reg_stat == 1 || reg_stat == 5),
+			roaming: (reg_stat == 5),
+			stat: reg_stat,
+			plmn: plmn,
+			operator: plmn_name(plmn),
+			act: act,
+			rat: (serving && serving.rat) ? serving.rat : act_name(act)
+		},
+		signal: {
+			csq: csq,
+			rssi: rssi,
+			rsrp: serving ? serving.rsrp : null,
+			rsrq: serving ? serving.rsrq : null,
+			sinr: serving ? serving.sinr : null
+		},
+		serving: serving,
+		cells: cells,
+		carriers: carriers,
+		temps: temps,
+		wan: wan
+	};
+
+	write_file(CACHE_FILE, sprintf('%J', res));
+	return res;
+}
+
+function do_get_locks() {
+	let erat_raw = at_raw('AT+ERAT?');
+	let e5g_raw = at_raw('AT+E5GOPT?');
+	let epb_raw = at_raw('AT+EPBSEH?');
+	let cap_raw = at_raw('AT+EPBSEH=?');
+	let lock_raw = at_raw('AT+EMMCHLCK?');
+	let cops_raw = at_raw('AT+COPS?');
+
+	let erat = { act: null, prefer: null, mode: null, locked: false, raw: erat_raw };
+	let em = match(erat_raw, /\+ERAT:\s*(\d+),(\d+),(\d+),(\d+),(\d+)/);
+	if (em) {
+		erat.act = int(em[1]);
+		erat.prefer = int(em[2]);
+		erat.mode = int(em[3]);
+		erat.locked = (em[5] == '1');
+	} else {
+		let em3 = match(erat_raw, /\+ERAT:\s*(\d+),(\d+),(\d+)/);
+		if (em3) { erat.act = int(em3[1]); erat.prefer = int(em3[2]); erat.mode = int(em3[3]); }
+	}
+
+	let e5gopt = null;
+	let g5 = match(e5g_raw, /\+E5GOPT:\s*(\d+)/);
+	if (g5) e5gopt = int(g5[1]);
+
+	let bands = parse_epbseh(epb_raw);
+	let supported = parse_epbseh(cap_raw);
+	let ctrl = read_ctrl();
+	if (bands && !ctrl.baseline) {
+		ctrl.baseline = {
+			gsm: bands.gsm,
+			umts: bands.umts,
+			lte_mask: bands.lte_mask,
+			nr_sa_mask: bands.nr_sa_mask
+		};
+		save_ctrl(ctrl);
+	}
+
+	let cell_lock = { enabled: false, rat: null, arfcn: null, pci: null, raw: lock_raw };
+	let lm = match(lock_raw, /\+EMMCHLCK:\s*(\d+)/);
+	if (lm) {
+		cell_lock.enabled = (lm[1] == '1');
+		let lm2 = match(lock_raw, /\+EMMCHLCK:\s*\d+,(\d+),(\d+),(\d+),(\d+)/);
+		if (lm2) {
+			cell_lock.rat = int(lm2[1]);
+			cell_lock.arfcn = int(lm2[3]);
+			cell_lock.pci = int(lm2[4]);
+		}
+	}
+
+	let cops = { mode: 0, plmn: '', act: 0, raw: cops_raw };
+	let om = match(cops_raw, /\+COPS:\s*(\d+)/);
+	if (om) {
+		cops.mode = int(om[1]);
+		let om2 = match(cops_raw, /\+COPS:\s*\d+,\d+,"(\d+)",(\d+)/);
+		if (om2) {
+			cops.plmn = om2[1] ?? '';
+			cops.act = int(om2[2]);
+		}
+	}
+
+	return {
+		ok: true,
+		erat: erat,
+		e5gopt: e5gopt,
+		bands: bands,
+		supported: supported,
+		cell_lock: cell_lock,
+		cops: cops,
+		saved: ctrl
+	};
+}
+
+function do_set_rat(args) {
+	let mode = int(args.rat_mode);
+	let want_e5g = (args.e5gopt != null && args.e5gopt !== '') ? int(args.e5gopt) : null;
+	let before = do_get_locks();
+	if (before.erat && before.erat.locked)
+		return { ok: false, error: '当前处于小区锁定状态，请先解除小区锁定再切换网络制式' };
+
+	let prev_mode = before.erat ? before.erat.mode : null;
+	let prev_e5g = before.e5gopt;
+
+	let e5g_resp = '';
+	if (want_e5g != null && want_e5g != prev_e5g) {
+		e5g_resp = at_raw(sprintf('AT+E5GOPT=%d', want_e5g));
+	}
+
+	// Prefer native mipc_wan_cli --nw_set_rat (per COMPAL-Q10 open-source control logic), fallback to AT+ERAT
+	let mipc_resp = trim(run_cmd(sprintf('flock %s %s --nw_set_rat %d 2>&1', shell_quote(LOCK_FILE), MIPC, mode)));
+	let erat_resp = mipc_resp;
+	if (index(mipc_resp, 'success') < 0) {
+		erat_resp = at_raw(sprintf('AT+ERAT=%d', mode));
+	}
+
+	// Verify readback up to 3 times; rollback on mismatch
+	let verified = false;
+	let after = null;
+	for (let i = 0; i < 3; i++) {
+		sleep(1000);
+		after = do_get_locks();
+		if (after.erat && after.erat.mode == mode && (want_e5g == null || after.e5gopt == want_e5g)) {
+			verified = true;
+			break;
+		}
+	}
+
+	if (!verified) {
+		if (prev_e5g != null && want_e5g != prev_e5g) at_raw(sprintf('AT+E5GOPT=%d', prev_e5g));
+		if (prev_mode != null && prev_mode != mode) run_cmd(sprintf('flock %s %s --nw_set_rat %d >/dev/null 2>&1', shell_quote(LOCK_FILE), MIPC, prev_mode));
+		fs.unlink(CACHE_FILE);
+		return { ok: false, error: '制式回读校验未通过，已自动回滚原设置', erat_resp: erat_resp, e5gopt_resp: e5g_resp, locks: do_get_locks() };
+	}
+
+	fs.unlink(CACHE_FILE);
+	trigger_soft_redial();
+	return {
+		ok: true,
+		erat_resp: erat_resp,
+		e5gopt_resp: e5g_resp,
+		redial_requested: true,
+		locks: after
+	};
+}
+
+function do_set_bands(args) {
+	let cur = parse_epbseh(at_raw('AT+EPBSEH?'));
+	if (!cur) return { ok: false, error: '无法读取当前频段 (AT+EPBSEH?)' };
+
+	let ctrl = read_ctrl();
+	if (!ctrl.baseline) {
+		ctrl.baseline = { gsm: cur.gsm, umts: cur.umts, lte_mask: cur.lte_mask, nr_sa_mask: cur.nr_sa_mask };
+	}
+
+	let gsm = cur.gsm;
+	let umts = cur.umts;
+	let lte_mask = cur.lte_mask;
+	let nr_mask = cur.nr_sa_mask;
+	let note = '';
+
+	if (args.reset) {
+		let base = ctrl.baseline;
+		gsm = base.gsm || '0000009a';
+		umts = base.umts || '0000019b';
+		lte_mask = base.lte_mask || '880800C5000003E0';
+		nr_mask = base.nr_sa_mask || '090808C50000016000007000';
+		delete ctrl.bands;
+	} else {
+		// MTK AT+EPBSEH ignores all-zero masks (keeps previous mask and returns OK).
+		// Only overwrite a RAT's mask when at least 1 band is selected for that RAT.
+		if (type(args.lte_bands) == 'array' && length(args.lte_bands) > 0) {
+			lte_mask = bands_to_mask(args.lte_bands, 2);
+		} else {
+			note += '（4G 频段未勾选，保持原 4G 频段；如需纯 5G 请在下方将制式切为「仅 5G NR」）';
+		}
+		if (type(args.nr_bands) == 'array' && length(args.nr_bands) > 0) {
+			nr_mask = bands_to_mask(args.nr_bands, 3);
+		} else {
+			note += '（5G 频段未勾选，保持原 5G 频段；如需纯 4G 请将制式切为「仅 4G LTE」）';
+		}
+		ctrl.bands = { gsm: gsm, umts: umts, lte_mask: lte_mask, nr_sa_mask: nr_mask };
+	}
+
+	let cmd = sprintf('AT+EPBSEH="%s","%s","%s","%s"', gsm, umts, lte_mask, nr_mask);
+	let resp = at_raw(cmd);
+	fs.unlink(CACHE_FILE);
+	let verify = parse_epbseh(at_raw('AT+EPBSEH?'));
+	let cmd_ok = (index(resp, 'ERROR') < 0);
+	let lte_match = verify && (uc(verify.lte_mask) == uc(lte_mask));
+	let nr_match = verify && (uc(verify.nr_sa_mask) == uc(nr_mask));
+	let ok = cmd_ok && lte_match && nr_match;
+	let err = '';
+	if (!cmd_ok) {
+		err = 'AT 指令被拒绝: ' + resp;
+	} else if (!ok) {
+		err = sprintf('基带回读与目标不一致 (目标 LTE=%s/NR=%s, 实际 LTE=%s/NR=%s)，可能包含基带 NV 未开放的频段',
+			lte_mask, nr_mask, verify ? verify.lte_mask : '-', verify ? verify.nr_sa_mask : '-');
+	}
+	if (ok) {
+		save_ctrl(ctrl);
+		trigger_soft_redial();
+	}
+	return {
+		ok: ok,
+		error: err,
+		note: note,
+		cmd: cmd,
+		response: resp,
+		redial_requested: ok,
+		bands: verify
+	};
+}
+
+function do_set_cell_lock(args) {
+	let enable = args.enable ? 1 : 0;
+	let ctrl = read_ctrl();
+	let cmd = 'AT+EMMCHLCK=0';
+	if (enable) {
+		let rat = int(args.rat ?? 7);
+		let arfcn = int(args.arfcn ?? 0);
+		let pci = int(args.pci ?? 0);
+		if (rat != 7 && rat != 11) return { ok: false, error: '仅支持 4G LTE (7) 或 5G NR (11)' };
+		let max_pci = (rat == 11) ? 1007 : 503;
+		let max_arfcn = (rat == 11) ? 3279165 : 262143;
+		if (arfcn <= 0 || arfcn > max_arfcn) return { ok: false, error: '无效的频点 (ARFCN)' };
+		if (pci < 0 || pci > max_pci) return { ok: false, error: sprintf('无效的 PCI (范围 0~%d)', max_pci) };
+		cmd = sprintf('AT+EMMCHLCK=1,%d,0,%d,%d,0', rat, arfcn, pci);
+		ctrl.cell = { rat: rat, arfcn: arfcn, pci: pci };
+	} else {
+		delete ctrl.cell;
+	}
+	let resp = at_raw(cmd);
+	let ok = (index(resp, 'ERROR') < 0);
+	if (ok) {
+		save_ctrl(ctrl);
+		trigger_soft_redial();
+	}
+	fs.unlink(CACHE_FILE);
+	return {
+		ok: ok,
+		cmd: cmd,
+		response: resp,
+		redial_requested: ok,
+		locks: do_get_locks()
+	};
+}
+
+function do_set_plmn(args) {
+	let mode = int(args.mode ?? 0);
+	let cmd = 'AT+COPS=0';
+	if (mode == 1) {
+		let plmn = replace(args.plmn ?? '', /[^0-9]/g, '');
+		let act = int(args.act ?? 7);
+		if (length(plmn) < 5) return { ok: false, error: 'PLMN 格式无效 (例如 46011)' };
+		cmd = sprintf('AT+COPS=1,2,"%s",%d', plmn, act);
+	}
+	let resp = at_raw(cmd);
+	fs.unlink(CACHE_FILE);
+	return { ok: (index(resp, 'ERROR') < 0), cmd: cmd, response: resp };
+}
+
+function do_get_network() {
+	let cgd_raw = at_raw('AT+CGDCONT?');
+	let apns = [];
+	for (let line in split(cgd_raw, '\n')) {
+		let m = match(line, /\+CGDCONT:\s*(\d+),"([^"]*)","([^"]*)"/);
+		if (m) push(apns, { cid: int(m[1]), pdp_type: m[2], apn: m[3] });
+	}
+
+	let rdp_raw = at_raw('AT+CGCONTRDP');
+	let active_pdp = [];
+	for (let line in split(rdp_raw, '\n')) {
+		let m = match(line, /\+CGCONTRDP:\s*(\d+),(\d+),"([^"]*)","([^"]*)","([^"]*)","([^"]*)","([^"]*)"/);
+		if (m) push(active_pdp, { cid: int(m[1]), bearer: int(m[2]), apn: m[3], dns1: m[6], dns2: m[7] });
+	}
+
+	let cpin = at_raw('AT+CPIN?');
+	let epinc = at_raw('AT+EPINC');
+	let clck = at_raw('AT+CLCK="SC",2');
+	let csca = at_raw('AT+CSCA?');
+	let eusim = at_raw('AT+EUSIM?');
+
+	let pin1 = null, puk1 = null;
+	let pm = match(epinc, /\+EPINC:\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)/);
+	if (pm) { pin1 = int(pm[1]); puk1 = int(pm[3]); }
+
+	let pin_locked = (index(clck, '+CLCK: 1') >= 0);
+	let smsc = '';
+	let sm = match(csca, /\+CSCA:\s*"([^"]+)"/);
+	if (sm) smsc = sm[1];
+
+	let ctx = uci.cursor();
+	let ttl_en = ctx.get('q10-modem', 'ttl', 'enabled') == '1';
+	let ttl_val = int(ctx.get('q10-modem', 'ttl', 'value') ?? '64');
+	let restore_boot = (ctx.get('q10-modem', 'control', 'restore_on_boot') != '0');
+	let wan_uci = {
+		apn: ctx.get('network', 'wan', 'apn') ?? '',
+		iptype: ctx.get('network', 'wan', 'iptype') ?? '3',
+		auth: ctx.get('network', 'wan', 'auth') ?? '0',
+		username: ctx.get('network', 'wan', 'username') ?? '',
+		password: ctx.get('network', 'wan', 'password') ?? '',
+		auto_conf: (ctx.get('network', 'wan', 'auto_conf') == '1'),
+		disabled: (ctx.get('network', 'wan', 'disabled') == '1')
+	};
+
+	// Clients from dhcp.leases + ip neigh
+	let leases = {};
+	let lf = read_file('/tmp/dhcp.leases', '');
+	for (let line in split(lf, '\n')) {
+		let p = split(trim(line), /\s+/);
+		if (length(p) >= 4) leases[lc(p[1])] = { ip: p[2], host: (p[3] == '*' ? '' : p[3]) };
+	}
+	let clients = [];
+	let neigh = run_cmd('ip neigh show dev br-lan 2>/dev/null');
+	for (let line in split(neigh, '\n')) {
+		let m = match(line, /^([0-9.]+)\s+lladdr\s+([0-9a-f:]+)\s+(\S+)/i);
+		if (m) {
+			let mac = lc(m[2]);
+			let ls = leases[mac] ?? {};
+			push(clients, { ip: m[1], mac: mac, state: m[3], host: ls.host || '未知设备' });
+		}
+	}
+
+	// Interface stats
+	let ifaces = [];
+	let nd = read_file('/proc/net/dev', '');
+	for (let line in split(nd, '\n')) {
+		let m = match(trim(line), /^([^:]+):\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)/);
+		if (m && m[1] != 'lo') {
+			let rx = int(m[2]), tx = int(m[4]);
+			if (index(m[1], 'ccmni') == 0 && rx == 0 && tx == 0) continue;
+			if (index(m[1], 'ifb') == 0 && rx == 0 && tx == 0) continue;
+			push(ifaces, { name: m[1], rx_bytes: rx, rx_pkts: int(m[3]), tx_bytes: tx, tx_pkts: int(m[5]) });
+		}
+	}
+
+	return {
+		ok: true,
+		apns: apns,
+		wan_uci: wan_uci,
+		restore_on_boot: restore_boot,
+		active_pdp: active_pdp,
+		ttl: { enabled: ttl_en, value: ttl_val, nft_active: !!fs.stat('/etc/nftables.d/90-q10-ttl.nft') },
+		sim: {
+			cpin: trim(replace(cpin, /\n?OK$/, '')),
+			pin1_left: pin1,
+			puk1_left: puk1,
+			pin_locked: pin_locked,
+			smsc: smsc,
+			eusim: trim(replace(eusim, /\n?OK$/, ''))
+		},
+		clients: clients,
+		ifaces: ifaces
+	};
+}
+
+function do_set_wan_apn(args) {
+	let apn = replace(args.apn ?? '', /["\r\n]/g, '');
+	let iptype = '' + (args.iptype ?? '3');
+	let auth = '' + (args.auth ?? '0');
+	let user = replace(args.username ?? '', /[\r\n]/g, '');
+	let pass = replace(args.password ?? '', /[\r\n]/g, '');
+	let auto_conf = args.auto_conf ? '1' : '0';
+
+	if (auto_conf == '1' && apn == '') {
+		apn = trim(run_cmd('/usr/sbin/q10-sim-apn 2>/dev/null')) || 'ctnet';
+	}
+
+	let ctx = uci.cursor();
+	ctx.set('network', 'wan', 'apn', apn);
+	ctx.set('network', 'wan', 'iptype', iptype);
+	ctx.set('network', 'wan', 'auth', auth);
+	ctx.set('network', 'wan', 'username', user);
+	ctx.set('network', 'wan', 'password', pass);
+	ctx.set('network', 'wan', 'auto_conf', auto_conf);
+	ctx.commit('network');
+
+	let pdp = (iptype == '1') ? 'IP' : ((iptype == '2') ? 'IPV6' : 'IPV4V6');
+	let resp = at_raw(sprintf('AT+CGDCONT=0,"%s","%s"', pdp, apn));
+	trigger_soft_redial();
+	return { ok: true, apn: apn, pdp: pdp, response: resp };
+}
+
+function do_set_apn(args) {
+	let cid = int(args.cid ?? 0);
+	let pdp = args.pdp_type ?? 'IPV4V6';
+	let apn = replace(args.apn ?? '', /["\r\n]/g, '');
+	if (pdp != 'IP' && pdp != 'IPV6' && pdp != 'IPV4V6')
+		return { ok: false, error: 'PDP 类型无效' };
+	let cmd = sprintf('AT+CGDCONT=%d,"%s","%s"', cid, pdp, apn);
+	let resp = at_raw(cmd);
+	return { ok: (index(resp, 'ERROR') < 0), cmd: cmd, response: resp };
+}
+
+function do_set_ttl(args) {
+	let enabled = args.enabled ? true : false;
+	let val = int(args.value ?? 64);
+	if (val < 1 || val > 255) return { ok: false, error: 'TTL 取值范围 1~255' };
+
+	let ctx = uci.cursor();
+	ctx.set('q10-modem', 'ttl', 'ttl');
+	ctx.set('q10-modem', 'ttl', 'enabled', enabled ? '1' : '0');
+	ctx.set('q10-modem', 'ttl', 'value', '' + val);
+	ctx.commit('q10-modem');
+
+	let nft_path = '/etc/nftables.d/90-q10-ttl.nft';
+	if (enabled) {
+		let rules = sprintf(
+			"chain q10_ttl_mangle {\n" +
+			"  type filter hook postrouting priority mangle; policy accept;\n" +
+			"  oifname \"ccmni*\" ip ttl set %d\n" +
+			"  oifname \"ccmni*\" ip6 hoplimit set %d\n" +
+			"}\n", val, val);
+		write_file(nft_path, rules);
+	} else {
+		fs.unlink(nft_path);
+	}
+	run_cmd('/etc/init.d/firewall reload >/dev/null 2>&1');
+	return { ok: true, enabled: enabled, value: val };
+}
+
+function do_sim_pin(args) {
+	let act = args.action ?? '';
+	let pin = replace(args.pin ?? '', /[^0-9]/g, '');
+	let new_pin = replace(args.new_pin ?? '', /[^0-9]/g, '');
+	let puk = replace(args.puk ?? '', /[^0-9]/g, '');
+	let cmd = '';
+	if (act == 'verify') cmd = sprintf('AT+CPIN="%s"', pin);
+	else if (act == 'enable') cmd = sprintf('AT+CLCK="SC",1,"%s"', pin);
+	else if (act == 'disable') cmd = sprintf('AT+CLCK="SC",0,"%s"', pin);
+	else if (act == 'change') cmd = sprintf('AT+CPWD="SC","%s","%s"', pin, new_pin);
+	else if (act == 'unblock') cmd = sprintf('AT+CPIN="%s","%s"', puk, new_pin);
+	else return { ok: false, error: '未知操作' };
+
+	let resp = at_raw(cmd);
+	return { ok: (index(resp, 'ERROR') < 0), response: resp };
+}
+
+function do_radio_action(args) {
+	let act = args.action ?? '';
+	let resp = '';
+	if (act == 'redial') {
+		run_cmd('(ifdown wan; sleep 1; ifup wan) >/dev/null 2>&1 &');
+		resp = '已触发 WAN 重新拨号';
+	} else if (act == 'rf_reset') {
+		let r1 = at_raw('AT+CFUN=0');
+		sleep(2000);
+		let r2 = at_raw('AT+CFUN=1');
+		resp = r1 + '\n' + r2;
+	} else if (act == 'airplane_on') {
+		resp = at_raw('AT+CFUN=4');
+	} else if (act == 'airplane_off') {
+		resp = at_raw('AT+CFUN=1');
+	} else if (act == 'modem_reboot') {
+		resp = at_raw('AT+CFUN=1,1');
+		fs.unlink(IDENT_FILE);
+	} else if (act == 'data_off') {
+		let ctx = uci.cursor();
+		ctx.set('network', 'wan', 'disabled', '1');
+		ctx.commit('network');
+		run_cmd('ifdown wan >/dev/null 2>&1 &');
+		resp = '已关闭蜂窝数据（保留 VoLTE 语音与短信）';
+	} else if (act == 'data_on') {
+		let ctx = uci.cursor();
+		ctx.delete('network', 'wan', 'disabled');
+		ctx.commit('network');
+		run_cmd('ifup wan >/dev/null 2>&1 &');
+		resp = '已开启蜂窝数据并触发拨号';
+	} else if (act == 'restore_boot_on' || act == 'restore_boot_off') {
+		let ctx = uci.cursor();
+		ctx.set('q10-modem', 'control', 'control');
+		ctx.set('q10-modem', 'control', 'restore_on_boot', act == 'restore_boot_on' ? '1' : '0');
+		ctx.commit('q10-modem');
+		resp = (act == 'restore_boot_on') ? '已开启开机自动恢复锁频/锁小区' : '已关闭开机自动恢复锁频/锁小区';
+	} else if (act == 'ims_rearm') {
+		run_cmd('/usr/sbin/q10-ims-profile auto >/dev/null 2>&1 || true');
+		run_cmd(sprintf('flock %s %s --ims_set_config 3 >/dev/null 2>&1 || true', shell_quote(LOCK_FILE), MIPC));
+		at_raw('AT+CIREG=2');
+		at_raw('AT+EIMSCFG=1,0,0,0,1,1');
+		sleep(1500);
+		resp = trim(run_cmd(MIPC + ' --ims_get_status 2>/dev/null'));
+	} else {
+		return { ok: false, error: '未知操作: ' + act };
+	}
+	fs.unlink(CACHE_FILE);
+	return { ok: (index(resp, 'ERROR') < 0), action: act, response: resp };
+}
+
+function do_set_imei(args) {
+	if (!args.confirm) return { ok: false, error: '需要确认操作' };
+	let imei = replace(args.imei ?? '', /[^0-9]/g, '');
+	if (length(imei) != 15) return { ok: false, error: 'IMEI 必须为 15 位数字' };
+	let resp = at_raw(sprintf('AT+EGMR=1,7,"%s"', imei));
+	let rb = at_raw('AT+EGMR=0,7');
+	fs.unlink(CACHE_FILE);
+	fs.unlink(IDENT_FILE);
+	return { ok: (index(resp, 'ERROR') < 0), response: resp, readback: rb };
+}
+
+function do_get_sms_meta() {
+	let cpms = at_raw('AT+CPMS?');
+	let csca = at_raw('AT+CSCA?');
+	let storage = { used: 0, total: 0, raw: cpms };
+	let mm = match(cpms, /\+CPMS:\s*"[^"]*",\s*(\d+),\s*(\d+)/);
+	if (mm) { storage.used = int(mm[1]); storage.total = int(mm[2]); }
+	let smsc = '';
+	let sm = match(csca, /\+CSCA:\s*"([^"]+)"/);
+	if (sm) smsc = sm[1];
+
+	let ctx = uci.cursor();
+	let fwd = {
+		enabled: ctx.get('q10-modem', 'sms_fwd', 'enabled') == '1',
+		channel: ctx.get('q10-modem', 'sms_fwd', 'channel') ?? 'telegram',
+		url: ctx.get('q10-modem', 'sms_fwd', 'url') ?? '',
+		token: ctx.get('q10-modem', 'sms_fwd', 'token') ?? '',
+		chat_id: ctx.get('q10-modem', 'sms_fwd', 'chat_id') ?? '',
+		template: ctx.get('q10-modem', 'sms_fwd', 'template') ?? '【Q10短信】\n发件人: {SENDER}\n时间: {TIME}\n内容: {CONTENT}'
+	};
+	return { ok: true, storage: storage, smsc: smsc, forwarder: fwd };
+}
+
+function do_set_smsc(args) {
+	let smsc = replace(args.smsc ?? '', /[^0-9+]/g, '');
+	if (length(smsc) < 5) return { ok: false, error: '短信中心号码格式无效' };
+	let tosca = (substr(smsc, 0, 1) == '+') ? 145 : 129;
+	let resp = at_raw(sprintf('AT+CSCA="%s",%d', smsc, tosca));
+	return { ok: (index(resp, 'ERROR') < 0), response: resp };
+}
+
+function do_save_forwarder(args) {
+	let ctx = uci.cursor();
+	ctx.set('q10-modem', 'sms_fwd', 'forwarder');
+	ctx.set('q10-modem', 'sms_fwd', 'enabled', args.enabled ? '1' : '0');
+	ctx.set('q10-modem', 'sms_fwd', 'channel', args.channel ?? 'telegram');
+	ctx.set('q10-modem', 'sms_fwd', 'url', args.url ?? '');
+	ctx.set('q10-modem', 'sms_fwd', 'token', args.token ?? '');
+	ctx.set('q10-modem', 'sms_fwd', 'chat_id', args.chat_id ?? '');
+	ctx.set('q10-modem', 'sms_fwd', 'template', args.template ?? '');
+	ctx.commit('q10-modem');
+	return { ok: true };
+}
+
+function do_test_forwarder(args) {
+	let ch = args.channel ?? 'telegram';
+	let url = args.url ?? '';
+	let token = args.token ?? '';
+	let chat_id = args.chat_id ?? '';
+	let tpl = args.template || '【Q10测试推送】发件人: {SENDER} 时间: {TIME} 内容: {CONTENT}';
+	let msg = replace(replace(replace(tpl, '{SENDER}', '10001'), '{TIME}', trim(run_cmd('date "+%Y-%m-%d %H:%M:%S"'))), '{CONTENT}', '这是一条来自 Q10 LuCI 原生基带管理的测试推送。');
+
+	let cmd = sprintf('/usr/sbin/q10-sms-forwarder.sh test %s %s %s %s %s 2>&1',
+		shell_quote(ch), shell_quote(url), shell_quote(token), shell_quote(chat_id), shell_quote(msg));
+	let out = trim(run_cmd(cmd));
+	return { ok: (index(out, 'PUSH_OK') >= 0), output: out };
+}
+
+function do_get_diag() {
+	let ceer = at_raw('AT+CEER');
+	let ims = trim(run_cmd(MIPC + ' --ims_get_status 2>/dev/null'));
+	let radio = trim(run_cmd(MIPC + ' --nw_radio_state_get 2>/dev/null'));
+	let qtemp = parse_qtemp(at_raw('AT+QTEMP'));
+	let sys_temps = [];
+	let tz = fs.glob('/sys/class/thermal/thermal_zone*') ?? [];
+	for (let z in tz) {
+		let t = read_file(z + '/type', '');
+		let v = int(read_file(z + '/temp', '0'));
+		if (t && v > 0) push(sys_temps, { name: t, temp: v / 1000.0 });
+	}
+	let hnat_ok = !!fs.stat('/sys/kernel/debug/hnat');
+	let ft = trim(run_cmd('nft list flowtable inet fw4 ft 2>/dev/null'));
+	let ccci_logs = trim(run_cmd("dmesg | grep -v 'ccmni[0-9](' | grep -iE 'ccci|md1|exception|assert|wdt|hs2|aee' | tail -n 20"));
+	let saved_ctrl = read_file('/etc/q10/radio-control.json', '{}');
+	return {
+		ok: true,
+		md_state: read_file('/sys/kernel/ccci/boot', 'unknown'),
+		ceer: trim(replace(ceer, /\n?OK$/, '')),
+		ims: ims,
+		radio: radio,
+		qtemp: qtemp,
+		sys_temps: sys_temps,
+		loadavg: read_file('/proc/loadavg', ''),
+		hnat: hnat_ok,
+		flowtable: ft != '',
+		ccci_logs: ccci_logs,
+		saved_locks: saved_ctrl
+	};
+}
+
+const METHODS = {
+	overview: { force: false },
+	at_exec: { cmd: 'str' },
+	radio_action: { action: 'str' },
+	get_locks: {},
+	set_rat: { rat_mode: 0, e5gopt: 0 },
+	set_bands: { lte_bands: [], nr_bands: [], reset: false },
+	set_cell_lock: { enable: false, rat: 7, arfcn: 0, pci: 0 },
+	set_plmn: { mode: 0, plmn: 'str', act: 7 },
+	get_network: {},
+	set_apn: { cid: 0, pdp_type: 'str', apn: 'str' },
+	set_wan_apn: { apn: 'str', iptype: 'str', auth: 'str', username: 'str', password: 'str', auto_conf: false },
+	set_ttl: { enabled: false, value: 0 },
+	sim_pin: { action: 'str', pin: 'str', new_pin: 'str', puk: 'str' },
+	set_imei: { imei: 'str', confirm: false },
+	get_sms_meta: {},
+	set_smsc: { smsc: 'str' },
+	save_forwarder: { enabled: false, channel: 'str', url: 'str', token: 'str', chat_id: 'str', template: 'str' },
+	test_forwarder: { channel: 'str', url: 'str', token: 'str', chat_id: 'str', template: 'str' },
+	plmn_scan_start: {},
+	plmn_scan_status: {},
+	save_traffic_plan: { plan_gb: 0, reset_day: 0, warn_pct: 0, reset_used: false },
+	get_diag: {}
+};
+
+if (ARGV[0] == 'list') {
+	print(sprintf('%J\n', METHODS));
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let method = ARGV[1];
+	let raw_in = trim(fs.stdin.read('all') ?? '');
+	let args = raw_in ? (json(raw_in) ?? {}) : {};
+	let out = { ok: false, error: 'unsupported method' };
+
+	if (method == 'overview') out = do_overview(!!args.force);
+	else if (method == 'at_exec') {
+		let c = trim(args.cmd ?? '');
+		if (!c) out = { ok: false, error: 'AT 命令不能为空' };
+		else out = { ok: true, cmd: c, response: at_raw(c) };
+	}
+	else if (method == 'radio_action') out = do_radio_action(args);
+	else if (method == 'get_locks') out = do_get_locks();
+	else if (method == 'set_rat') out = do_set_rat(args);
+	else if (method == 'set_bands') out = do_set_bands(args);
+	else if (method == 'set_cell_lock') out = do_set_cell_lock(args);
+	else if (method == 'set_plmn') out = do_set_plmn(args);
+	else if (method == 'get_network') out = do_get_network();
+	else if (method == 'set_apn') out = do_set_apn(args);
+	else if (method == 'set_wan_apn') out = do_set_wan_apn(args);
+	else if (method == 'set_ttl') out = do_set_ttl(args);
+	else if (method == 'sim_pin') out = do_sim_pin(args);
+	else if (method == 'set_imei') out = do_set_imei(args);
+	else if (method == 'get_sms_meta') out = do_get_sms_meta();
+	else if (method == 'set_smsc') out = do_set_smsc(args);
+	else if (method == 'save_forwarder') out = do_save_forwarder(args);
+	else if (method == 'test_forwarder') out = do_test_forwarder(args);
+	else if (method == 'plmn_scan_start') out = json(trim(run_cmd('/usr/sbin/q10-plmn-scan.sh start'))) ?? { ok: false };
+	else if (method == 'plmn_scan_status') out = json(trim(run_cmd('/usr/sbin/q10-plmn-scan.sh status'))) ?? { ok: false };
+	else if (method == 'save_traffic_plan') out = do_save_traffic_plan(args);
+	else if (method == 'get_diag') out = do_get_diag();
+
+	print(sprintf('%J\n', out));
+	exit(0);
+}

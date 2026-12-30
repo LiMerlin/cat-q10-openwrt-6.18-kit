@@ -1,0 +1,447 @@
+#!/bin/sh
+# rg500l-panel - Unified RPCD backend for RG500L-EU (MT6890 NAND 50-part A/B)
+# Provides: overview, thermal (thermal_zone + RTL8221B PHY hwmon), slot_status, slot_switch, slot_reboot, exec_cmd
+
+. /usr/share/libubox/jshn.sh
+
+read_file_or() {
+	[ -r "$1" ] && cat "$1" 2>/dev/null || printf '%s' "$2"
+}
+
+get_active_slot() {
+	local s
+	s=$(tr ' ' '\n' < /proc/cmdline | grep -oE 'bootslot=[ab]' | head -n1 | cut -d= -f2)
+	[ -n "$s" ] && printf '%s' "$s" || printf 'a'
+}
+
+get_active_ccmni() {
+	local dev
+	dev=$(ip route show default 2>/dev/null | awk '/dev ccmni/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+	[ -n "$dev" ] || dev=$(ip -br addr show 2>/dev/null | awk '/^ccmni[0-9]+/ && $3!=""{print $1; exit}')
+	printf '%s' "$dev"
+}
+
+do_overview() {
+	local slot kernel hostname uptime_s load1 load5 load15
+	slot=$(get_active_slot)
+	kernel=$(uname -r)
+	hostname=$(uci -q get system.@system[0].hostname || cat /proc/sys/kernel/hostname)
+	uptime_s=$(awk '{print int($1)}' /proc/uptime)
+	read -r load1 load5 load15 _ < /proc/loadavg
+
+	# Quick CPU usage sample (150ms)
+	local a1 b1 c1 d1 e1 f1 g1 a2 b2 c2 d2 e2 f2 g2 t1 t2 idle1 idle2 dt di cpu_pct
+	read -r _ a1 b1 c1 d1 e1 f1 g1 _ < /proc/stat
+	usleep 150000 2>/dev/null || sleep 1
+	read -r _ a2 b2 c2 d2 e2 f2 g2 _ < /proc/stat
+	t1=$((a1+b1+c1+d1+e1+f1+g1)); idle1=$((d1+e1))
+	t2=$((a2+b2+c2+d2+e2+f2+g2)); idle2=$((d2+e2))
+	dt=$((t2-t1)); di=$((idle2-idle1))
+	if [ "$dt" -gt 0 ]; then cpu_pct=$(( (dt - di) * 100 / dt )); else cpu_pct=0; fi
+
+	local mem_total mem_avail mem_used
+	eval "$(awk '
+		/^MemTotal:/     { t=$2 }
+		/^MemFree:/      { f=$2 }
+		/^MemAvailable:/ { a=$2 }
+		/^Buffers:/      { b=$2 }
+		/^Cached:/       { c=$2 }
+		/^SReclaimable:/ { r=$2 }
+		END {
+			u = t - f - b - c - r
+			if (u < 0) u = t - (a ? a : f)
+			printf "mem_total=%d mem_avail=%d mem_used=%d\n", t, (a ? a : f), u
+		}' /proc/meminfo)"
+
+	local wan_dev wan_ip4 wan_ip6 wan_gw rx_b tx_b rx_p tx_p tx_drop
+	wan_dev=$(get_active_ccmni)
+	wan_ip4=""; wan_ip6=""; wan_gw=""; rx_b=0; tx_b=0; rx_p=0; tx_p=0; tx_drop=0
+	if [ -n "$wan_dev" ]; then
+		wan_ip4=$(ip -4 -o addr show dev "$wan_dev" 2>/dev/null | awk '{print $4; exit}')
+		wan_ip6=$(ip -6 -o addr show dev "$wan_dev" scope global 2>/dev/null | awk '{print $4; exit}')
+		wan_gw=$(ip route show default dev "$wan_dev" 2>/dev/null | awk '{print $3; exit}')
+		rx_b=$(read_file_or "/sys/class/net/$wan_dev/statistics/rx_bytes" 0)
+		tx_b=$(read_file_or "/sys/class/net/$wan_dev/statistics/tx_bytes" 0)
+		rx_p=$(read_file_or "/sys/class/net/$wan_dev/statistics/rx_packets" 0)
+		tx_p=$(read_file_or "/sys/class/net/$wan_dev/statistics/tx_packets" 0)
+		tx_drop=$(read_file_or "/sys/class/net/$wan_dev/statistics/tx_dropped" 0)
+	fi
+
+	local md_state clients conntrack et_up et_ip wind_up dns_up
+	md_state=$(read_file_or /sys/kernel/ccci/boot "unknown")
+	clients=$(ip neigh show dev br-lan 2>/dev/null | grep -cE 'REACHABLE|STALE|DELAY')
+	conntrack=$(read_file_or /proc/sys/net/netfilter/nf_conntrack_count 0)
+	et_up=0; pgrep -f easytier-core >/dev/null 2>&1 && et_up=1
+	et_ip=$(ip -4 -o addr show dev tun_et 2>/dev/null | awk '{print $4; exit}')
+	[ -n "$et_ip" ] || et_ip=$(ip -4 -o addr show dev tun0 2>/dev/null | awk '{print $4; exit}')
+	[ -n "$et_ip" ] || et_ip=$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(tun|easytier)/ {print $4; exit}')
+	wind_up=0; pgrep -f 'windserver|wind-server' >/dev/null 2>&1 && wind_up=1
+	dns_up=0; pidof dnsmasq >/dev/null 2>&1 && dns_up=1
+
+	# Key temperatures (millidegrees) for RG500L-EU (MT6890)
+	local t_soc=0 t_cpu=0 t_md=0 t_rf=0 t_nrpa=0 t_ltepa=0 t_pmic=0 sensor_cnt=0
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ -d "$z" ] || continue
+		local zt tv
+		zt=$(cat "$z/type" 2>/dev/null)
+		tv=$(cat "$z/temp" 2>/dev/null)
+		case "$tv" in ''|*[!0-9-]*) continue ;; esac
+		[ "$tv" -gt 0 ] || continue
+		sensor_cnt=$((sensor_cnt + 1))
+		case "$zt" in
+			soc_dram_ntc|soc_max) t_soc="$tv" ;;
+			cpu_little0) t_cpu="$tv" ;;
+			md_rf) t_md="$tv" ;;
+			rf_ntc) t_rf="$tv" ;;
+			nrpa_ntc) t_nrpa="$tv" ;;
+			ltepa_ntc) t_ltepa="$tv" ;;
+			pmic_vcore) t_pmic="$tv" ;;
+		esac
+	done
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/temp1_input" ] || continue
+		local htv
+		htv=$(cat "$h/temp1_input" 2>/dev/null)
+		case "$htv" in ''|*[!0-9-]*) continue ;; esac
+		[ "$htv" -gt 0 ] && sensor_cnt=$((sensor_cnt + 1))
+	done
+
+	json_init
+	json_add_string hostname "$hostname"
+	json_add_string kernel "$kernel"
+	json_add_string slot "$slot"
+	json_add_int uptime "$uptime_s"
+	json_add_string load "$load1 / $load5 / $load15"
+	json_add_int cpu_pct "$cpu_pct"
+	json_add_int mem_total_kb "${mem_total:-0}"
+	json_add_int mem_used_kb "${mem_used:-0}"
+	json_add_int mem_avail_kb "${mem_avail:-0}"
+	json_add_string md_state "$md_state"
+	json_add_int clients "${clients:-0}"
+	json_add_int conntrack "${conntrack:-0}"
+	json_add_int easytier_up "$et_up"
+	json_add_string easytier_ip "$et_ip"
+	json_add_int wind_up "$wind_up"
+	json_add_int dnsmasq_up "$dns_up"
+	json_add_int sensor_count "$sensor_cnt"
+
+	json_add_object wan
+	json_add_string dev "$wan_dev"
+	json_add_string ip4 "$wan_ip4"
+	json_add_string ip6 "$wan_ip6"
+	json_add_string gw "$wan_gw"
+	json_add_string rx_bytes "$rx_b"
+	json_add_string tx_bytes "$tx_b"
+	json_add_int rx_packets "${rx_p:-0}"
+	json_add_int tx_packets "${tx_p:-0}"
+	json_add_int tx_dropped "${tx_drop:-0}"
+	json_close_object
+
+	json_add_object temps
+	json_add_int soc "${t_soc:-0}"
+	json_add_int cpu "${t_cpu:-0}"
+	json_add_int modem "${t_md:-0}"
+	json_add_int rf "${t_rf:-0}"
+	json_add_int nrpa "${t_nrpa:-0}"
+	json_add_int ltepa "${t_ltepa:-0}"
+	json_add_int pmic "${t_pmic:-0}"
+	json_close_object
+
+	json_add_array ports
+	for p in eth0 eth1; do
+		[ -d "/sys/class/net/$p" ] || continue
+		json_add_object ""
+		json_add_string name "$p"
+		json_add_string state "$(read_file_or /sys/class/net/$p/operstate down)"
+		json_add_int speed "$(read_file_or /sys/class/net/$p/speed -1)"
+		json_add_string duplex "$(read_file_or /sys/class/net/$p/duplex unknown)"
+		json_close_object
+	done
+	json_close_array
+
+	local ov_tot=0 ov_used=0 ov_avail=0 ov_pct=0
+	set -- $(df -k /overlay 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $2,$3,$4,$5}')
+	ov_tot="${1:-0}"; ov_used="${2:-0}"; ov_avail="${3:-0}"; ov_pct="${4:-0}"
+	json_add_object overlay
+	json_add_int total_kb "$ov_tot"
+	json_add_int used_kb "$ov_used"
+	json_add_int avail_kb "$ov_avail"
+	json_add_int pct "$ov_pct"
+	json_close_object
+
+	json_add_array cpu_khz
+	for c in /sys/devices/system/cpu/cpu[0-9]*; do
+		[ -r "$c/cpufreq/scaling_cur_freq" ] || continue
+		json_add_int "" "$(cat "$c/cpufreq/scaling_cur_freq" 2>/dev/null || echo 0)"
+	done
+	json_close_array
+
+	json_add_array leases
+	if [ -r /tmp/dhcp.leases ]; then
+		while read -r _ mac ip host _; do
+			[ -n "$ip" ] || continue
+			local st
+			st=$(ip neigh show "$ip" dev br-lan 2>/dev/null | awk '{print $NF; exit}')
+			json_add_object ""
+			json_add_string host "${host:-未知设备}"
+			json_add_string ip "$ip"
+			json_add_string mac "$mac"
+			json_add_string state "${st:-LEASE}"
+			json_close_object
+		done < /tmp/dhcp.leases
+	fi
+	json_close_array
+
+	json_dump
+}
+
+mtd_dev() {
+	local name="$1" m
+	m=$(awk -F: -v n="\"$name\"" '$0 ~ n {print $1; exit}' /proc/mtd 2>/dev/null)
+	[ -n "$m" ] && printf '/dev/%sro' "$m"
+}
+
+part_ok() {
+	local dev
+	dev=$(mtd_dev "$1")
+	[ -c "$dev" ] || { printf '0'; return; }
+	[ "$(dd if="$dev" bs=512 count=1 2>/dev/null | tr -d '\000\377' | wc -c)" -gt 0 ] && printf '1' || printf '0'
+}
+
+get_md_ver() {
+	local dev ver
+	dev=$(mtd_dev "$1")
+	[ -c "$dev" ] || { printf 'Unknown'; return; }
+	ver=$(dd if="$dev" bs=1 skip=0 count=8192 2>/dev/null | tr -cd 'A-Za-z0-9._:/ -' | grep -oE 'MOLY\.[A-Za-z0-9._-]+' | head -n1 | sed 's/M\{3,\}$//')
+	[ -n "$ver" ] && printf '%s' "$ver" || printf 'Detected'
+}
+
+read_misc_hdr() {
+	local dev
+	dev=$(mtd_dev "misc")
+	[ -c "$dev" ] || return
+	dd if="$dev" bs=1 skip=2048 count=16 2>/dev/null | hexdump -v -e '1/1 "%02x"'
+}
+
+format_misc_query() {
+	local hex="$1"
+	if [ "${#hex}" -ne 32 ]; then
+		printf 'unreadable (%s)' "$hex"
+		return
+	fi
+	local magic ap at as bp bt bs next="?"
+	magic=$(printf '%s' "$hex" | cut -c1-8)
+	ap=$(printf '%s' "$hex" | cut -c17-18)
+	at=$(printf '%s' "$hex" | cut -c19-20)
+	as=$(printf '%s' "$hex" | cut -c21-22)
+	bp=$(printf '%s' "$hex" | cut -c25-26)
+	bt=$(printf '%s' "$hex" | cut -c27-28)
+	bs=$(printf '%s' "$hex" | cut -c29-30)
+	[ "$ap" = "0f" ] && next="Slot A"
+	[ "$bp" = "0f" ] && next="Slot B"
+	printf 'magic=%s | A(prio=%s tries=%s succ=%s) | B(prio=%s tries=%s succ=%s) | 下次启动=%s' \
+		"$magic" "$ap" "$at" "$as" "$bp" "$bt" "$bs" "$next"
+}
+
+write_misc_target() {
+	local target="$1" hdr_hex tmp="/tmp/rg500l_misc_switch.bin"
+	if [ "$target" = "b" ]; then
+		hdr_hex="00414230ffffffff0e0001000f000100"
+	else
+		hdr_hex="00414230ffffffff0f0001000e000100"
+	fi
+	# Build 1 MiB 0xFF-filled misc image with 4 redundant 16-byte AB0 records
+	lua -e '
+		local hdr = ("'"$hdr_hex"'"):gsub("..", function(x) return string.char(tonumber(x, 16)) end)
+		local ff = string.rep(string.char(0xff), 262144)
+		local blk = ff:sub(1, 2048) .. hdr .. ff:sub(2065)
+		local f = assert(io.open("'"$tmp"'", "wb"))
+		for _ = 1, 4 do f:write(blk) end
+		f:close()
+	' 2>/dev/null || return 1
+	[ "$(wc -c < "$tmp" 2>/dev/null)" = "1048576" ] || { rm -f "$tmp"; return 1; }
+	mtd write "$tmp" misc >/dev/null 2>&1
+	local rc=$?
+	rm -f "$tmp"
+	sync
+	[ "$rc" -eq 0 ] || return 1
+	[ "$(read_misc_hdr)" = "$hdr_hex" ]
+}
+
+do_thermal() {
+	local load1 load5 load15 mem_total mem_avail mem_used
+	read -r load1 load5 load15 _ < /proc/loadavg
+	eval "$(awk '
+		/^MemTotal:/     { t=$2 }
+		/^MemFree:/      { f=$2 }
+		/^MemAvailable:/ { a=$2 }
+		/^Buffers:/      { b=$2 }
+		/^Cached:/       { c=$2 }
+		/^SReclaimable:/ { r=$2 }
+		END {
+			u = t - f - b - c - r
+			if (u < 0) u = t - (a ? a : f)
+			printf "mem_total=%d mem_avail=%d mem_used=%d\n", t, (a ? a : f), u
+		}' /proc/meminfo)"
+
+	json_init
+	json_add_string load "$load1 / $load5 / $load15"
+	json_add_int mem_total_kb "${mem_total:-0}"
+	json_add_int mem_used_kb "${mem_used:-0}"
+
+	json_add_array zones
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ -d "$z" ] || continue
+		local zn zt tv
+		zn=$(basename "$z")
+		zt=$(read_file_or "$z/type" "$zn")
+		tv=$(cat "$z/temp" 2>/dev/null)
+		case "$tv" in ''|*[!0-9-]*) continue ;; esac
+		[ "$tv" -gt 0 ] || continue
+		json_add_object ""
+		json_add_string zone "$zn"
+		json_add_string type "$zt"
+		json_add_int temp_mc "$tv"
+		json_close_object
+	done
+	# Also include RTL8221B 2.5G PHY hwmon sensors
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/temp1_input" ] || continue
+		local hn tv tag
+		hn=$(basename "$h")
+		tv=$(cat "$h/temp1_input" 2>/dev/null)
+		case "$tv" in ''|*[!0-9-]*) continue ;; esac
+		[ "$tv" -gt 0 ] || continue
+		case "$(cat "$h/name" 2>/dev/null)" in
+			*:01) tag="phy_eth0" ;;
+			*:00) tag="phy_eth1" ;;
+			*) tag="$hn" ;;
+		esac
+		json_add_object ""
+		json_add_string zone "$hn"
+		json_add_string type "$tag"
+		json_add_int temp_mc "$tv"
+		json_close_object
+	done
+	json_close_array
+
+	json_dump
+}
+
+do_slot_status() {
+	local cur raw query next_slot="a"
+	cur=$(get_active_slot)
+	raw=$(read_misc_hdr)
+	query=$(format_misc_query "$raw")
+	case "$(printf '%s' "$raw" | cut -c25-26)" in 0f) next_slot="b" ;; esac
+
+	json_init
+	json_add_string active "$cur"
+	json_add_string next "$next_slot"
+	json_add_string kernel "$(uname -r)"
+	json_add_string raw "$raw"
+	json_add_string query "$query"
+
+	json_add_object slot_a
+	json_add_int boot "$(part_ok boot_a)"
+	json_add_int rootfs "$(part_ok rootfs_a)"
+	json_add_int md1img "$(part_ok md1img_a)"
+	json_add_int md1dsp "$(part_ok md1dsp_a)"
+	json_add_string baseband "$(get_md_ver md1img_a)"
+	json_close_object
+
+	json_add_object slot_b
+	json_add_int boot "$(part_ok boot_b)"
+	json_add_int rootfs "$(part_ok rootfs_b)"
+	json_add_int md1img "$(part_ok md1img_b)"
+	json_add_int md1dsp "$(part_ok md1dsp_b)"
+	json_add_string baseband "$(get_md_ver md1img_b)"
+	json_close_object
+
+	json_dump
+}
+
+do_slot_switch() {
+	local cur raw target
+	cur=$(get_active_slot)
+	raw=$(read_misc_hdr)
+	if [ "$(printf '%s' "$raw" | cut -c25-26)" = "0f" ]; then
+		target="a"
+	elif [ "$(printf '%s' "$raw" | cut -c17-18)" = "0f" ]; then
+		target="b"
+	else
+		[ "$cur" = "a" ] && target="b" || target="a"
+	fi
+
+	# Safety: verify target boot + rootfs are non-blank before switching
+	if [ "$(part_ok "boot_$target")" != "1" ] || [ "$(part_ok "rootfs_$target")" != "1" ]; then
+		json_init
+		json_add_boolean ok 0
+		json_add_string output "目标槽位 Slot $target 的 boot/rootfs 分区为空或不可读，已拒绝切换"
+		json_add_string query "$(format_misc_query "$raw")"
+		json_dump
+		return
+	fi
+
+	if write_misc_target "$target"; then
+		local new_raw
+		new_raw=$(read_misc_hdr)
+		json_init
+		json_add_boolean ok 1
+		json_add_string target "$target"
+		json_add_string output "已写入 misc (mtd3) 4 处冗余头并回读校验通过：下次启动将进入 Slot $(printf '%s' "$target" | tr 'ab' 'AB')"
+		json_add_string query "$(format_misc_query "$new_raw")"
+		json_dump
+	else
+		json_init
+		json_add_boolean ok 0
+		json_add_string output "写入 misc (mtd3) 失败或回读校验不一致"
+		json_add_string query "$(format_misc_query "$(read_misc_hdr)")"
+		json_dump
+	fi
+}
+
+do_slot_reboot() {
+	(sleep 1; sync; reboot) >/dev/null 2>&1 &
+	json_init
+	json_add_boolean ok 1
+	json_add_string message "Reboot scheduled"
+	json_dump
+}
+
+do_exec_cmd() {
+	local input cmd out rc
+	read -r input
+	json_load "$input"
+	json_get_var cmd cmd
+	if [ -z "$cmd" ]; then
+		json_init
+		json_add_int code 1
+		json_add_string output "Empty command"
+		json_dump
+		return
+	fi
+	out=$(sh -c "$cmd" 2>&1 | head -c 32768)
+	rc=$?
+	json_init
+	json_add_int code "$rc"
+	json_add_string output "$out"
+	json_dump
+}
+
+case "$1" in
+	list)
+		printf '{"overview":{},"thermal":{},"slot_status":{},"slot_switch":{},"slot_reboot":{},"exec_cmd":{"cmd":"str"}}\n'
+		;;
+	call)
+		case "$2" in
+			overview) do_overview ;;
+			thermal) do_thermal ;;
+			slot_status) do_slot_status ;;
+			slot_switch) do_slot_switch ;;
+			slot_reboot) do_slot_reboot ;;
+			exec_cmd) do_exec_cmd ;;
+			*) printf '{"error":"unknown method"}\n' ;;
+		esac
+		;;
+esac

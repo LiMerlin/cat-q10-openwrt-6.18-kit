@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+START=92
+STOP=90
+
+start() {
+	(sleep 12; /usr/sbin/q10-wifi.sh >/var/log/q10-wifi.log 2>&1) &
+	pkill -f '/usr/sbin/q10-wifi-watch.sh' 2>/dev/null || true
+	(/usr/sbin/q10-wifi-watch.sh >/dev/null 2>&1) &
+}
+
+stop() {
+	pkill -f '/usr/sbin/q10-wifi-watch.sh' 2>/dev/null || true
+	for pidf in /var/run/hostapd-5g.pid /var/run/hostapd-2g.pid; do
+		[ -f "$pidf" ] && kill "$(cat "$pidf")" 2>/dev/null || true
+		rm -f "$pidf"
+	done
+}

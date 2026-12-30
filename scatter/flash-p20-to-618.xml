@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<flash-mode>
+  <version>1.0</version>
+  <project>evb6890v1_64_cpe_nand</project>
+  <dagent>DA_Q10_FULL_RECOVERY.bin</dagent>
+  <scatter>scatter-p20-to-618.xml</scatter>
+  <contact>CAT-Q10-6.18-Share</contact>
+  <build_time>2026-12-30 09:20:00</build_time>
+  <build_version>CAT-Q10-OpenWrt-6.18.60-b26-P20-Clean</build_version>
+</flash-mode>

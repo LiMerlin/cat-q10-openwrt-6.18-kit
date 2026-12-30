@@ -1,0 +1,412 @@
+#!/bin/sh
+# dlink-cellular - Focused Voice / Call-Forwarding / Call-Waiting RPCD backend for RG500L-EU
+
+MIPC=/usr/sbin/q10-cell-cli
+LOCKF=/var/lock/dlink-cellular-rpcd.lock
+
+err() { printf '{"ok":false,"error":"%s"}\n' "$1"; }
+okj() { echo '{"ok":true}'; }
+
+atq() { $MIPC --at_cmd "$1" 2>/dev/null | tr -d '\r'; }
+clean_at() {
+	$MIPC --at_cmd "$1" 2>/dev/null | tr -d '\r' |
+		sed '/^AT response:$/d; /^$/d; /^OK$/d; /^ERROR$/d; /^+CME ERROR/d'
+}
+at_first() { clean_at "$1" | head -1; }
+json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'; }
+
+diag_checks() {
+	local sim="unknown" radio=null ims=null ratmode ceer
+	case "$($MIPC --show_sim_status 2>/dev/null)" in
+		*COMPLETE_READY*|*MIPC_SIM_STATE_ACTIVE*|*READY*) sim=ready ;;
+		*PIN_REQUIRED*) sim=pin ;;
+		*PUK_REQUIRED*) sim=puk ;;
+	esac
+	[ "$sim" = "unknown" ] && case "$(at_first 'AT+CPIN?')" in *READY*) sim=ready ;; esac
+
+	case "$($MIPC --nw_radio_state_get 2>/dev/null)" in
+		*RADIO_STATE_ON*) radio=true ;;
+		*RADIO_STATE_OFF*) radio=false ;;
+	esac
+	[ "$radio" = "null" ] && case "$(at_first 'AT+CFUN?')" in *1*) radio=true ;; *0*|*4*) radio=false ;; esac
+
+	case "$($MIPC --ims_get_status 2>/dev/null)" in
+		*Registered*) ims=true ;;
+		*'Not Registered'*|*'Not registered'*|*Unregistered*) ims=false ;;
+	esac
+
+	ratmode=$($MIPC --nw_get_rat 2>/dev/null | sed -n 's/^Current:[[:space:]]*//p' | head -1)
+	case "$ratmode" in ''|*[!0-9A-Za-z\ /+-]*) ratmode="" ;; esac
+	ceer=$(at_first 'AT+CEER' | sed 's/^+CEER:[[:space:]]*//' | cut -d, -f1)
+	case "$ceer" in ''|*[!0-9]*) ceer=null ;; esac
+	printf '{"ok":true,"sim":"%s","radio":%s,"ims":%s,"ceer":%s,"ratmode":"%s"}\n' \
+		"$sim" "$radio" "$ims" "$ceer" "$ratmode"
+}
+
+jnum() { case "$1" in ''|*[!0-9.-]*) printf 'null';; *) printf '%s' "$1";; esac; }
+
+SUMMARY_CACHE=/tmp/dlink-cellular-summary.json
+SUMMARY_TS=/tmp/dlink-cellular-summary.ts
+SUMMARY_TTL=6
+
+do_summary_cached() {
+	local now ts out
+	now=$(date +%s)
+	ts=$(cat "$SUMMARY_TS" 2>/dev/null || echo 0)
+	case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+	if [ -s "$SUMMARY_CACHE" ] && [ $((now - ts)) -lt "$SUMMARY_TTL" ]; then
+		cat "$SUMMARY_CACHE"
+		return 0
+	fi
+	out=$(do_summary)
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out" > "${SUMMARY_CACHE}.tmp" && mv -f "${SUMMARY_CACHE}.tmp" "$SUMMARY_CACHE"
+		printf '%s\n' "$now" > "$SUMMARY_TS"
+		printf '%s\n' "$out"
+	else
+		do_summary
+	fi
+}
+
+do_summary() {
+	grep -q "md1:4" /sys/kernel/ccci/boot 2>/dev/null || { echo '{"ok":true,"register":{"state":0,"registered":false,"rat":"","plmn":"","tac":0,"cell":"0","reject":0},"lte":null,"nr":null,"cells":[],"carriers":[],"ecell_cells":0,"source":"md-not-ready"}'; return 0; }
+	local reg_stat cereg creg state registered cops plmn act cesq csq rssi rsrp rsrq sinr10
+	reg_stat=$(atq 'AT+C5GREG?' | sed -n 's/^+C5GREG: [0-9]*,\([0-9]*\).*/\1/p' | head -1)
+	case "$reg_stat" in
+		1|5) ;;
+		*)
+			cereg=$(atq 'AT+CEREG?' | sed -n 's/^+CEREG: [0-9]*,\([0-9]*\).*/\1/p' | head -1)
+			case "$cereg" in
+				1|5) reg_stat=$cereg ;;
+				*) [ -n "$reg_stat" ] || reg_stat=$cereg ;;
+			esac
+			;;
+	esac
+	case "$reg_stat" in
+		1|5) ;;
+		*)
+			creg=$(atq 'AT+CREG?' | sed -n 's/^+CREG: [0-9]*,\([0-9]*\).*/\1/p' | head -1)
+			case "$creg" in
+				1|5) reg_stat=$creg ;;
+				*) [ -n "$reg_stat" ] || reg_stat=$creg ;;
+			esac
+			;;
+	esac
+	case "$reg_stat" in
+		1) state=2; registered=true ;;
+		5) state=6; registered=true ;;
+		2) state=3; registered=false ;;
+		3) state=4; registered=false ;;
+		*) state=0; registered=false ;;
+	esac
+
+	cops=$(atq 'AT+COPS?')
+	plmn=$(printf '%s\n' "$cops" | sed -n 's/.*"\([0-9][0-9]*\)".*/\1/p' | head -1)
+	act=$(printf '%s\n' "$cops" | sed -n 's/.*,\([0-9][0-9]*\)$/\1/p' | head -1)
+	case "$plmn" in ''|*[!0-9]*) plmn="" ;; esac
+	case "$act" in ''|*[!0-9]*) act="" ;; esac
+
+	local ecell_raw cells carriers ecell_cells serving s_tac s_cell s_rat
+	ecell_raw=$(atq 'AT+ECELL' | awk '
+	function hex2dec(s,   i,d,v) {
+		s=toupper(s); gsub(/[^0-9A-F]/,"",s); v=0
+		for(i=1;i<=length(s);i++){ d=index("0123456789ABCDEF",substr(s,i,1))-1; if(d<0) return 0; v=v*16+d }
+		return v
+	}
+	function lte_band(a) {
+		if(a>=0&&a<=599)return 1;      if(a>=600&&a<=1199)return 2
+		if(a>=1200&&a<=1949)return 3;  if(a>=1950&&a<=2399)return 4
+		if(a>=2400&&a<=2649)return 5;  if(a>=2750&&a<=3449)return 7
+		if(a>=3450&&a<=3799)return 8;  if(a>=5010&&a<=5179)return 12
+		if(a>=5180&&a<=5279)return 13; if(a>=5730&&a<=5849)return 17
+		if(a>=6150&&a<=6449)return 20; if(a>=8040&&a<=8689)return 25
+		if(a>=8690&&a<=9039)return 26; if(a>=9210&&a<=9659)return 28
+		if(a>=36200&&a<=36349)return 34;if(a>=37750&&a<=38249)return 38
+		if(a>=38250&&a<=38649)return 39;if(a>=38650&&a<=39649)return 40
+		if(a>=39650&&a<=41589)return 41;if(a>=41590&&a<=43589)return 42
+		if(a>=43590&&a<=45589)return 43;if(a>=55240&&a<=56739)return 48
+		if(a>=66436&&a<=67335)return 66
+		return 0
+	}
+	function nr_band(a,  f) {
+		if(a<600000) f=a*0.005
+		else if(a<2016667) f=3000+(a-600000)*0.015
+		else f=24250.08+(a-2016667)*0.00125
+		if(f>=2110&&f<=2170)return 1;  if(f>=1805&&f<=1880)return 3
+		if(f>=869&&f<=894)return 5;    if(f>=925&&f<=960)return 8
+		if(f>=758&&f<=803)return 28;   if(f>=2496&&f<=2690)return 41
+		if(f>=3300&&f<=3800)return 78; if(f>=3800&&f<=4200)return 77
+		if(f>=4400&&f<=5000)return 79; if(f>=5150&&f<=5925)return 46
+		if(f>=25700&&f<=26300)return 257; if(f>=24250&&f<=27500)return 258
+		if(f>=27500&&f<=28350)return 259; if(f>=14350&&f<=45000)return 261
+		return 0
+	}
+	{
+		line=$0
+		p=index(line,"+ECELL:")
+		if(p==0) next
+		line=substr(line,p+7)
+		sub(/^[[:space:]]*/,"",line); gsub(/\r/,"",line)
+		n=split(line,t,",")
+		cnt=t[1]+0
+		pos=2
+		for(i=1;i<=cnt;i++) {
+			if(pos+14>n) break
+			act=t[pos]+0
+			cidh=t[pos+1]; gsub(/[" \r]/,"",cidh)
+			tach=t[pos+2]; gsub(/[" \r]/,"",tach)
+			pci=t[pos+5]+0
+			s1=t[pos+6]+0; s2=t[pos+7]+0
+			ta=t[pos+10]+0; ext1=t[pos+11]+0
+			arfcn=t[pos+14]+0
+			pos+=15
+			if(act!=7 && act!=11) continue
+			cellid=hex2dec(cidh)
+			if(cidh ~ /^[Ff]+$/ || cellid==0 || cellid==16777215 || cellid==268435455 || cellid==4294967295) cellid=0
+			tac=hex2dec(tach)
+			if(tac>16777215) tac=0
+			rat=(act==11?"NR":"LTE")
+			rsrp=""; rsrq=""; sinr=""
+			if(act==11) {
+				if(s1>=0&&s1<=127) { rsrp=s1-157; if(rsrp< -160||rsrp> -30) rsrp="" }
+				if(s2>=0&&s2<=127) { rsrq=(s2-90)/2; if(rsrq< -45||rsrq>0) rsrq="" }
+				if(ext1>=0&&ext1<=127) { sinr=(ext1-48)*5; if(sinr< -350||sinr>500) sinr="" }
+			} else {
+				if(s1>=0&&s1<=97) { rsrp=s1-141; if(rsrp< -160||rsrp> -30) rsrp="" }
+				if(s2>=0&&s2<=34) { rsrq=s2/2-19.5; if(rsrq< -45||rsrq>0) rsrq="" }
+			}
+			obj=sprintf("{\"rat\":\"%s\",\"arfcn\":%d,\"pci\":%d,\"cell\":\"%.0f\",\"tac\":%d",rat,arfcn,pci,cellid,tac)
+			if(rsrp!="") obj=obj sprintf(",\"rsrp\":%d",rsrp)
+			if(rsrq!="") obj=obj sprintf(",\"rsrq\":%s",rsrq)
+			if(sinr!="") obj=obj sprintf(",\"sinr10\":%d",sinr)
+			if(i==1 && ta>=0 && ta<2147483647) obj=obj sprintf(",\"ta\":%d",ta)
+			obj=obj "}"
+			cells[++nc]=obj
+			if(i==1) {
+				first_tac=tac; first_cell=cellid; first_rat=rat
+				band=(act==11?nr_band(arfcn):lte_band(arfcn))
+				if(band>0) carrier=sprintf("{\"rat\":\"%s\",\"primary\":true,\"band\":%d,\"arfcn\":%d,\"pci\":%d,\"bw\":\"\",\"state\":2}",rat,band,arfcn,pci)
+			}
+		}
+	}
+	END {
+		out="["
+		for(k=1;k<=nc;k++){ if(k>1) out=out ","; out=out cells[k] }
+		out=out "]"
+		print out
+		if(carrier!="") print "[" carrier "]"; else print "[]"
+		print nc+0
+		printf "%.0f %.0f %s\n", first_tac+0, first_cell+0, first_rat
+	}
+	')
+
+	cells=$(printf '%s\n' "$ecell_raw" | sed -n '1p')
+	carriers=$(printf '%s\n' "$ecell_raw" | sed -n '2p')
+	ecell_cells=$(printf '%s\n' "$ecell_raw" | sed -n '3p')
+	serving=$(printf '%s\n' "$ecell_raw" | sed -n '4p')
+	[ -n "$cells" ] || cells='[]'
+	[ -n "$carriers" ] || carriers='[]'
+	case "$ecell_cells" in ''|*[!0-9]*) ecell_cells=0 ;; esac
+	s_tac=$(printf '%s' "$serving" | awk '{print $1}')
+	s_cell=$(printf '%s' "$serving" | awk '{print $2}')
+	s_rat=$(printf '%s' "$serving" | awk '{print $3}')
+
+	local f_rsrp f_rsrq f_sinr
+	f_rsrp=$(printf '%s' "$cells" | jsonfilter -e '@[0].rsrp' 2>/dev/null)
+	f_rsrq=$(printf '%s' "$cells" | jsonfilter -e '@[0].rsrq' 2>/dev/null)
+	f_sinr=$(printf '%s' "$cells" | jsonfilter -e '@[0].sinr10' 2>/dev/null)
+
+	# Fallback to AT+CESQ if AT+ECELL lacked metrics
+	if [ -z "$f_rsrp" ] || [ -z "$f_rsrq" ]; then
+		cesq=$(atq 'AT+CESQ' | sed -n 's/^+CESQ: //p' | head -1)
+		local rsrq_i rsrp_i nr_rsrq_i nr_rsrp_i nr_sinr_i
+		rsrq_i=$(printf '%s' "$cesq" | cut -d, -f5)
+		rsrp_i=$(printf '%s' "$cesq" | cut -d, -f6)
+		nr_rsrq_i=$(printf '%s' "$cesq" | cut -d, -f7)
+		nr_rsrp_i=$(printf '%s' "$cesq" | cut -d, -f8)
+		nr_sinr_i=$(printf '%s' "$cesq" | cut -d, -f9)
+		if [ -z "$f_rsrp" ]; then
+			case "$nr_rsrp_i" in ''|*[!0-9]*) ;; *) [ "$nr_rsrp_i" -le 126 ] && f_rsrp=$((nr_rsrp_i - 156)) ;; esac
+		fi
+		if [ -z "$f_rsrp" ]; then
+			case "$rsrp_i" in ''|*[!0-9]*) ;; *) [ "$rsrp_i" -le 97 ] && f_rsrp=$((rsrp_i - 140)) ;; esac
+		fi
+		if [ -z "$f_rsrq" ]; then
+			case "$nr_rsrq_i" in ''|*[!0-9]*) ;; *) [ "$nr_rsrq_i" -le 126 ] && f_rsrq=$(awk -v i="$nr_rsrq_i" 'BEGIN{printf "%.1f", i/2 - 43}') ;; esac
+		fi
+		if [ -z "$f_rsrq" ]; then
+			case "$rsrq_i" in ''|*[!0-9]*) ;; *) [ "$rsrq_i" -le 34 ] && f_rsrq=$(awk -v i="$rsrq_i" 'BEGIN{printf "%.1f", -20 + i * 0.5}') ;; esac
+		fi
+		if [ -z "$f_sinr" ]; then
+			case "$nr_sinr_i" in ''|*[!0-9]*) ;; *) [ "$nr_sinr_i" -le 127 ] && f_sinr=$(((nr_sinr_i * 5) - 230)) ;; esac
+		fi
+	fi
+
+	csq=$(atq 'AT+CSQ' | sed -n 's/^+CSQ: \([0-9]*\).*/\1/p' | head -1)
+	rssi=""
+	case "$csq" in ''|*[!0-9]*|99) ;; *) rssi=$((-113 + 2 * csq)) ;; esac
+
+	local rat="" lte="null" nr="null"
+	if [ "$s_rat" = "NR" ] || [ "$act" = "11" ] || [ "$act" = "12" ] || [ "$act" = "13" ]; then
+		if [ "$act" = "11" ] || [ "$act" = "12" ] || [ "$act" = "13" ] || [ "$s_rat" = "NR" ]; then
+			rat="5G SA"
+		else
+			rat="5G NSA"
+		fi
+		nr="{\"rsrp\":$(jnum "$f_rsrp"),\"rsrq\":$(jnum "$f_rsrq"),\"sinr10\":$(jnum "$f_sinr"),\"rssi\":$(jnum "$rssi")}"
+	elif [ "$s_rat" = "LTE" ] || [ "$act" = "7" ]; then
+		rat="LTE"
+		lte="{\"rsrp\":$(jnum "$f_rsrp"),\"rsrq\":$(jnum "$f_rsrq"),\"sinr10\":$(jnum "$f_sinr"),\"rssi\":$(jnum "$rssi")}"
+	fi
+
+	printf '{"ok":true,"register":{"state":%s,"registered":%s,"rat":"%s","plmn":"%s","tac":%s,"cell":"%s","reject":0},"lte":%s,"nr":%s,"cells":%s,"carriers":%s,"ecell_cells":%s,"source":"rg500l-at"}\n' \
+		"$state" "$registered" "$rat" "$plmn" "$(jnum "$s_tac")" "$(jnum "$s_cell")" "$lte" "$nr" "$cells" "$carriers" "$ecell_cells"
+}
+
+wan_redial() {
+	local dev=network.interface.wan wan pending i=0
+	wan=$(ubus -t 2 call "$dev" status 2>/dev/null) || { err wan_missing; return; }
+	pending=$(printf '%s\n' "$wan" | jsonfilter -e '@.pending' 2>/dev/null)
+	[ "$pending" != true ] || { err wan_pending; return; }
+	ubus -t 3 call "$dev" down >/dev/null 2>&1 || { err wan_down; return; }
+	while [ "$i" -lt 5 ]; do
+		if ubus -t 1 call "$dev" status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null | grep -q false; then
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	ubus -t 3 call "$dev" up >/dev/null 2>&1 || { err wan_up; return; }
+	okj
+}
+
+airplane_set() {
+	need_confirm || return
+	local val=1
+	if [ "$enabled" = "1" ] || [ "$enabled" = "true" ]; then
+		val=0
+	fi
+	$MIPC --nw_radio_state_set "$val" >/dev/null 2>&1 || { err radio_set; return; }
+	printf '{"ok":true,"enabled":%s}\n' "$([ "$val" = "0" ] && echo true || echo false)"
+}
+
+cf_query() {
+	case "$reason" in ''|*[!0-9]*) reason=0 ;; esac
+	[ "$reason" -le 3 ] || { err input; return; }
+	res=$(atq "AT+CCFC=$reason,2")
+	case "$res" in
+		*'CME ERROR: 30'*) err ss_unavailable; return ;;
+		*'CME ERROR'*|*ERROR*) err ss_rejected; return ;;
+	esac
+	line=$(printf '%s\n' "$res" | sed -n 's/^+CCFC:[[:space:]]*//p' | head -1)
+	st=$(printf '%s' "$line" | cut -d, -f1)
+	num=$(printf '%s' "$line" | awk -F, '{gsub(/"/,"",$3); print $3}')
+	tm=$(printf '%s' "$line" | awk -F, '{print $7}')
+	case "$tm" in ''|*[!0-9]*) tm=null ;; esac
+	numj=null; [ -n "$num" ] && numj="\"$(json_str "$num")\""
+	printf '{"ok":true,"reason":%s,"enabled":%s,"number":%s,"time":%s}\n' \
+		"$reason" "$([ "$st" = 1 ] && echo true || echo false)" "$numj" "$tm"
+}
+
+cf_set() {
+	need_confirm || return
+	case "$reason" in ''|*[!0-9]*) err input; return ;; esac
+	[ "$reason" -le 3 ] || { err input; return; }
+	if [ "$enabled" = "1" ] || [ "$enabled" = "true" ]; then
+		case "$number" in ''|*[!0-9+]*) err number; return ;; esac
+		local ntype=129
+		case "$number" in +*) ntype=145 ;; esac
+		if [ "$reason" = "2" ]; then
+			case "$time" in ''|*[!0-9]*) time=20 ;; esac
+			res=$(atq "AT+CCFC=$reason,3,\"$number\",$ntype,1,\"\",128,$time")
+		else
+			res=$(atq "AT+CCFC=$reason,3,\"$number\",$ntype,1")
+		fi
+	else
+		res=$(atq "AT+CCFC=$reason,4")
+	fi
+	case "$res" in
+		*'CME ERROR: 30'*) err ss_unavailable; return ;;
+		*'CME ERROR'*|*ERROR*) err ss_rejected; return ;;
+	esac
+	cf_query
+}
+
+cw_query() {
+	res=$(atq 'AT+CCWA=1,2')
+	case "$res" in
+		*'CME ERROR: 30'*) err ss_unavailable; return ;;
+		*'CME ERROR'*|*ERROR*) err ss_rejected; return ;;
+	esac
+	st=$(printf '%s\n' "$res" | sed -n 's/^+CCWA:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+	printf '{"ok":true,"enabled":%s}\n' "$([ "$st" = 1 ] && echo true || echo false)"
+}
+
+cw_set() {
+	need_confirm || return
+	local mode=0
+	[ "$enabled" = "1" ] || [ "$enabled" = "true" ] && mode=1
+	res=$(atq "AT+CCWA=1,$mode,1")
+	case "$res" in
+		*'CME ERROR: 30'*) err ss_unavailable; return ;;
+		*'CME ERROR'*|*ERROR*) err ss_rejected; return ;;
+	esac
+	cw_query
+}
+
+voice_status() {
+	out=$(lua /usr/libexec/dlink-at status 2>/dev/null)
+	if [ -n "$out" ]; then printf '%s\n' "$out"; else err at_offline; fi
+}
+
+at_action() {
+	out=$(lua /usr/libexec/dlink-at "$1" "$2" "$3" 2>/dev/null)
+	if [ -n "$out" ]; then printf '%s\n' "$out"; else err at_offline; fi
+}
+
+methods() {
+	cat <<'JSON'
+{"summary":{},"wan_redial":{"confirm":true},"airplane_set":{"enabled":true,"expected":true,"confirm":true},"diag_checks":{},"voice_status":{},"voice_dial":{"number":"","confirm":true},"voice_answer":{"id":"","confirm":true,"ringing_only":true,"peer":""},"voice_hangup":{"id":"","confirm":true,"ringing_only":true,"peer":""},"voice_dtmf":{"id":"","key":"","confirm":true},"cf_query":{"reason":0},"cf_set":{"reason":0,"enabled":true,"number":"","time":0,"confirm":true},"cw_query":{},"cw_set":{"enabled":true,"confirm":true}}
+JSON
+}
+
+[ "$1" = list ] && { methods; exit 0; }
+[ "$1" = call ] || exit 1
+
+exec 9>"$LOCKF" 2>/dev/null
+flock -w 3 9 2>/dev/null
+
+input=$(cat)
+[ -n "$input" ] || input='{}'
+. /usr/share/libubox/jshn.sh 2>/dev/null
+json_load "$input" 2>/dev/null
+json_get_var number number
+json_get_var id id
+json_get_var key key
+json_get_var reason reason
+json_get_var enabled enabled
+json_get_var time time
+json_get_var confirmed confirm
+json_get_type ctype confirm
+
+need_confirm() {
+	[ "$ctype:$confirmed" = boolean:1 ] || { err confirm; return 1; }
+}
+
+case "$2" in
+	summary) do_summary_cached ;;
+	wan_redial) need_confirm || exit 0; wan_redial ;;
+	airplane_set) airplane_set ;;
+	diag_checks) diag_checks ;;
+	voice_status) voice_status ;;
+	voice_dial) need_confirm || exit 0; [ -n "$number" ] || { err input; exit 0; }; at_action dial "$number" ;;
+	voice_answer) need_confirm || exit 0; [ -n "$id" ] || { err input; exit 0; }; at_action answer "$id" ;;
+	voice_hangup) need_confirm || exit 0; [ -n "$id" ] || { err input; exit 0; }; at_action hangup "$id" ;;
+	voice_dtmf) need_confirm || exit 0; [ -n "$id" ] && [ -n "$key" ] || { err input; exit 0; }; at_action dtmf "$id" "$key" ;;
+	cf_query) cf_query ;;
+	cf_set) cf_set ;;
+	cw_query) cw_query ;;
+	cw_set) cw_set ;;
+	*) err unsupported ;;
+esac
+exit 0
